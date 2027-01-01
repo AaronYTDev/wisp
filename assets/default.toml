@@ -10,8 +10,10 @@
 # Ctrl+Shift+Y previews the next theme.
 theme = "wisp"
 
-# Program to run instead of your login shell, e.g. ["fish", "-l"]
-# shell = ["/bin/bash"]
+# Program for new tabs: "whish" (made for wisp; your login shell if it is not installed),
+# "login" for your login shell, or any other, e.g. "fish" or ["bash", "-l"].
+# `wisp shell` shows a list to choose from.
+shell = "whish"
 
 [font]
 family = "monospace"       # any installed font; see `fc-list :spacing=mono family`

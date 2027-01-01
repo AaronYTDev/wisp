@@ -19,6 +19,11 @@ enum Kind {
     Font,
     Shell,
     Color,
+    Text,
+    /// Several words or commands, separated by spaces.
+    Words,
+    /// A color by name or number, for whish.
+    Ink,
 }
 
 #[derive(Clone, Copy)]
@@ -50,7 +55,6 @@ const WINDOW: &[Setting] = &[
     set("window", "max_fps", "Frame limit", int(10, 1000, 10), "Most redraws per second. Nothing is drawn while nothing changes."),
 ];
 const BEHAVIOR: &[Setting] = &[
-    set("", "shell", "Shell", Kind::Shell, "Program for new tabs. Empty means your login shell."),
     set("scroll", "history", "Scrollback", int(0, 1_000_000, 1000), "Lines kept per tab."),
     set("scroll", "wheel_lines", "Wheel speed", float(0.1, 100.0, 1.0), "Lines per wheel notch."),
     set("behavior", "copy_on_select", "Copy on select", Kind::Bool, "Selecting also copies to the main clipboard."),
@@ -60,14 +64,57 @@ const BEHAVIOR: &[Setting] = &[
     set("images", "memory", "Image memory", int(16, 8192, 16), "Megabytes of image data kept per screen."),
 ];
 const COLORS: &[(&str, &str)] = &[("foreground", "Text"), ("background", "Background"), ("cursor", "Cursor"), ("selection", "Selection"), ("accent", "Active tab, messages")];
-const PAGES: [&str; 6] = ["Appearance", "Window", "Behavior", "Colors", "Keys", "Environment"];
+const SHELL: Setting = set("", "shell", "Shell", Kind::Shell, "Program for new tabs. whish is made for wisp and asks before dangerous commands.");
+/// Settings of whish, which has a file of its own. Their sections start with "whish".
+const WHISH: &[Setting] = &[
+    set("whish.guard", "level", "Ask before danger", Kind::Choice(&["normal", "strict", "off"]), "Asks before rm, a fork bomb and the like. \"strict\" also asks before replacing files."),
+    set("whish.guard", "ask", "Also ask about", Kind::Words, "More commands to ask about. Quote those of several words: 'docker rm' 'kubectl delete'"),
+    set("whish.guard", "allow", "Never ask about", Kind::Words, "Commands to run without asking, such as 'git push -f'. The worst are always asked about."),
+    set("whish.prompt", "format", "Prompt", Kind::Text, "Parts: {dir} {path} {user} {host} {git} {venv} {jobs} {time} {status} {symbol} {newline} {red} {bold} {reset}"),
+    set("whish.prompt", "symbol", "Prompt symbol", Kind::Text, "Stands for {symbol}. It turns red after a command that failed."),
+    set("whish.prompt", "title", "Name tabs", Kind::Bool, "Tabs show the folder or the running command."),
+    set("whish.editor", "suggestions", "Suggestions", Kind::Bool, "Shows the rest of an earlier command in grey. Right takes it."),
+    set("whish.editor", "highlight", "Color commands", Kind::Bool, "Colors what you type, so that a command that does not exist stands out."),
+    set("whish", "auto_cd", "Go to folders", Kind::Bool, "The name of a folder alone goes there, without cd."),
+    set("whish", "greeting", "Greeting", Kind::Text, "Text shown in new tabs."),
+    set("whish", "path", "Program folders", Kind::Words, "Searched for programs before those in $PATH."),
+    set("whish.history", "size", "History", int(0, 1_000_000, 1000), "Commands to remember. 0 turns it off."),
+    set("whish.history", "ignore_space", "Space keeps secret", Kind::Bool, "Commands that start with a space are not remembered."),
+    set("whish.colors", "command", "Command color", Kind::Ink, INK), set("whish.colors", "error", "Unknown command", Kind::Ink, INK), set("whish.colors", "string", "Quoted text", Kind::Ink, INK),
+    set("whish.colors", "option", "Options", Kind::Ink, INK), set("whish.colors", "suggestion", "Suggestion", Kind::Ink, INK),
+];
+const INK: &str = "A name of the theme, like green or bright_black, or a color like #ff8800.";
+const WHISH_CONFIG: &str = include_str!("../assets/whish.toml");
+const PAGES: [&str; 7] = ["Appearance", "Window", "Behavior", "Colors", "Keys", "Environment", "Shell"];
+const SHELL_PAGE: usize = 6;
+const LOGIN: &str = "login shell";
+const OTHER: &str = "another command...";
+
+/// The section in the file of whish, if the setting belongs there.
+fn of_whish(section: &str) -> Option<&str> { if section == "whish" { Some("") } else { section.strip_prefix("whish.") } }
+
+fn whish_path() -> PathBuf { config::default_path().parent().and_then(Path::parent).unwrap_or(Path::new("")).join("whish/config.toml") }
+
+/// Shells on this computer, by name, each only once.
+fn shells() -> Vec<String> {
+    let listed = std::fs::read_to_string("/etc/shells").unwrap_or_default();
+    let more = ["bash", "fish", "zsh", "nu", "elvish", "xonsh", "ksh"];
+    let dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    let all = listed.lines().map(|l| l.trim().to_string()).filter(|l| l.starts_with('/')).chain(more.iter().filter_map(|n| dirs.iter().map(|d| d.join(n)).find(|p| config::is_program(p))).map(|p| p.to_string_lossy().into_owned()));
+    let mut out: Vec<String> = vec![];
+    for p in all {
+        let name = p.rsplit('/').next().unwrap_or("").to_string();
+        if !["sh", "rbash", "whish", "tmux", "screen", "nologin", "false"].contains(&name.as_str()) && config::is_program(Path::new(&p)) && !out.iter().any(|o| o.ends_with(&format!("/{name}"))) { out.push(p); }
+    }
+    out
+}
 
 /// One line of the current page.
-enum Row { Setting(Setting), Color(String, String), Key(String, String, bool), Env(String, String), Add(&'static str) }
+enum Row { Setting(Setting), Color(String, String), Key(String, String, bool), Env(String, String), Alias(String, String), Add(&'static str) }
 
 // ---- The config file --------------------------------------------------------------------------
 
-struct Doc { path: PathBuf, text: String, doc: DocumentMut, error: Option<String>, undo: Vec<String> }
+struct Doc { path: PathBuf, text: String, doc: DocumentMut, error: Option<String>, undo: Vec<String>, saves: usize }
 
 impl Doc {
     fn open(path: &Path) -> std::io::Result<Doc> {
@@ -75,9 +122,16 @@ impl Doc {
             if let Some(dir) = path.parent() { std::fs::create_dir_all(dir.join("themes"))?; }
             std::fs::write(path, DEFAULT_CONFIG)?;
         }
-        let mut d = Doc { path: path.into(), text: String::new(), doc: DocumentMut::new(), error: None, undo: vec![] };
+        let mut d = Doc { path: path.into(), text: String::new(), doc: DocumentMut::new(), error: None, undo: vec![], saves: 0 };
         d.set_text(std::fs::read_to_string(path)?);
         Ok(d)
+    }
+
+    /// For a file that may not exist yet. It is only made when something in it changes.
+    fn open_later(path: &Path, template: &str) -> Doc {
+        let mut d = Doc { path: path.into(), text: String::new(), doc: DocumentMut::new(), error: None, undo: vec![], saves: 0 };
+        d.set_text(std::fs::read_to_string(path).unwrap_or(template.into()));
+        d
     }
 
     fn set_text(&mut self, text: String) {
@@ -103,6 +157,7 @@ impl Doc {
     fn write(&mut self, text: String) -> Result<(), String> {
         let real = self.path.canonicalize().unwrap_or_else(|_| self.path.clone());
         let temp = real.with_file_name(format!(".wisp-config-{}", std::process::id()));
+        if let Some(d) = real.parent() { let _ = std::fs::create_dir_all(d); }
         let swap = || -> std::io::Result<()> {
             std::fs::write(&temp, &text)?;
             if let Ok(m) = std::fs::metadata(&real) { std::fs::set_permissions(&temp, m.permissions())?; }
@@ -122,6 +177,7 @@ impl Doc {
         let old = self.text.clone();
         self.write(text)?;
         self.undo.push(old);
+        self.saves += 1;
         Ok(())
     }
 
@@ -218,7 +274,15 @@ fn parse_value(kind: Kind, text: &str) -> Result<Option<Value>, String> {
             parse_color(&c).ok_or("Enter a color like #ff8800")?;
             c.into()
         }
-        Kind::Shell => Value::Array(words(t)?.into_iter().collect::<Array>()),
+        Kind::Shell => match words(t)? { w if w.len() == 1 => w[0].as_str().into(), w => Value::Array(w.into_iter().collect::<Array>()) },
+        Kind::Words => Value::Array(words(t)?.into_iter().collect::<Array>()),
+        // Spaces around it can be wanted, as in a prompt.
+        Kind::Text => text.into(),
+        Kind::Ink => {
+            let name = t.to_lowercase();
+            if !COLOR_KEYS.contains(&name.as_str()) && !(t.len() == 7 && parse_color(t).is_some()) { return Err("Enter a name like green or bright_black, or a color like #ff8800".into()); }
+            name.into()
+        }
         _ => t.into(),
     }))
 }
@@ -273,7 +337,7 @@ fn keys(buf: &mut Vec<u8>, flush: bool) -> Vec<In> {
 
 /// What happens with the text or entry picked in a popup.
 #[derive(Clone)]
-enum Goal { Set(Setting), KeyName, KeyAction(String), EnvName, EnvValue(String) }
+enum Goal { Set(Setting), KeyName, KeyAction(String), EnvName, EnvValue(String), AliasName, AliasValue(String) }
 
 enum Popup {
     Text { title: String, text: Vec<char>, at: usize, goal: Goal, error: Option<String> },
@@ -284,6 +348,12 @@ struct Editor {
     doc: Doc,
     cfg: Config,
     defaults: DocumentMut,
+    /// The settings of whish, and whether it is installed.
+    whish: Doc,
+    whish_defaults: DocumentMut,
+    has_whish: bool,
+    /// Which file each change was made in, true for that of whish.
+    changes: Vec<bool>,
     page: usize,
     at: usize,
     top: usize,
@@ -319,13 +389,26 @@ fn fit(s: &str, width: usize) -> String {
 fn swatch(c: u32) -> String { format!("\x1b[48;2;{};{};{}m", c >> 16 & 255, c >> 8 & 255, c & 255) }
 
 impl Editor {
-    fn new(doc: Doc, size: (usize, usize)) -> Editor {
+    fn new(doc: Doc, whish: Doc, has_whish: bool, size: (usize, usize)) -> Editor {
         let cfg = Self::effective(&doc.path);
         let defaults = DEFAULT_CONFIG.parse().unwrap_or_default();
-        Editor { doc, cfg, defaults, page: 0, at: 0, top: 0, popup: None, note: None, previewing: false, reset_colors_at: None, size, zones: vec![] }
+        let whish_defaults = WHISH_CONFIG.parse().unwrap_or_default();
+        Editor { doc, cfg, defaults, whish, whish_defaults, has_whish, changes: vec![], page: 0, at: 0, top: 0, popup: None, note: None, previewing: false, reset_colors_at: None, size, zones: vec![] }
     }
 
     fn effective(path: &Path) -> Config { match Config::load(path, &[]) { Ok((c, _)) => c, Err((_, c)) => c } }
+
+    /// The file that the current page is mostly about.
+    fn file(&self) -> &Doc { if self.page == SHELL_PAGE && self.has_whish { &self.whish } else { &self.doc } }
+    fn get(&self, section: &str, key: &str) -> Option<&Value> { match of_whish(section) { Some(s) => self.whish.get(s, key), None => self.doc.get(section, key) } }
+    fn put(&mut self, section: &str, key: &str, v: Option<Value>) -> Result<(), String> {
+        let own = of_whish(section);
+        let doc = if own.is_some() { &mut self.whish } else { &mut self.doc };
+        let before = doc.saves;
+        let r = doc.put(own.unwrap_or(section), key, v);
+        if doc.saves > before { self.changes.push(own.is_some()); }
+        r
+    }
 
     fn rows(&self) -> Vec<Row> {
         match self.page {
@@ -344,6 +427,9 @@ impl Editor {
                 }).collect();
                 [Row::Add("Add a key...")].into_iter().chain(own.into_iter().map(|(k, a)| Row::Key(k, a, true))).chain(builtin).collect()
             }
+            SHELL_PAGE if !self.has_whish => vec![Row::Setting(SHELL), Row::Add("whish is not installed")],
+            SHELL_PAGE => [Row::Setting(SHELL)].into_iter().chain(WHISH.iter().copied().map(Row::Setting)).chain([Row::Add("Add an alias...")])
+                .chain(self.whish.table("aliases").into_iter().flat_map(|t| t.iter()).filter_map(|(k, v)| Some(Row::Alias(k.to_string(), v.as_value().map(plain)?)))).collect(),
             _ => [Row::Add("Add a variable...")].into_iter().chain(self.doc.table("env").into_iter().flat_map(|t| t.iter())
                 .filter_map(|(k, v)| Some(Row::Env(k.to_string(), v.as_value().map(plain)?)))).collect(),
         }
@@ -359,10 +445,11 @@ impl Editor {
     }
 
     fn default_of(&self, s: &Setting) -> Option<Value> {
-        let t = if s.section.is_empty() { Some(self.defaults.as_table() as &dyn TableLike) } else { self.defaults.get(s.section)?.as_table_like() };
+        let (defaults, section) = match of_whish(s.section) { Some(o) => (&self.whish_defaults, o), None => (&self.defaults, s.section) };
+        let t = if section.is_empty() { Some(defaults.as_table() as &dyn TableLike) } else { defaults.get(section)?.as_table_like() };
         t?.get(s.key)?.as_value().map(|v| v.clone().decorated(" ", ""))
     }
-    fn value_of(&self, s: &Setting) -> Option<Value> { self.doc.get(s.section, s.key).cloned().or_else(|| self.default_of(s)) }
+    fn value_of(&self, s: &Setting) -> Option<Value> { self.get(s.section, s.key).cloned().or_else(|| self.default_of(s)) }
 
     /// Label, value, and whether the user changed it.
     fn describe(&self, r: &Row) -> (String, String, bool) {
@@ -370,11 +457,18 @@ impl Editor {
             Row::Setting(s) => {
                 let (now, default) = (self.value_of(s).map(|v| plain(&v)), self.default_of(s).map(|v| plain(&v)));
                 let same = now == default || (now.as_ref().and_then(|n| n.parse::<f64>().ok()).is_some_and(|n| default.as_ref().and_then(|d| d.parse().ok()) == Some(n)));
-                (s.label.into(), now.unwrap_or("your login shell".into()), !same)
+                let now = match (s.kind, now.unwrap_or_default()) {
+                    (Kind::Shell, n) if n == "login" => "your login shell".into(),
+                    (Kind::Shell, n) if n == "whish" && !self.has_whish => "your login shell (whish is not installed)".into(),
+                    (Kind::Words, n) if n.is_empty() => "nothing".into(),
+                    (Kind::Text, n) if n.starts_with(' ') || n.ends_with(' ') => format!("\"{n}\""),
+                    (_, n) => n,
+                };
+                (s.label.into(), now, !same)
             }
             Row::Color(k, l) => (l.clone(), format!("#{:06x}", self.color(k)), self.doc.get("colors", k).is_some()),
             Row::Key(k, a, own) => (k.clone(), a.escape_debug().to_string(), *own),
-            Row::Env(k, v) => (k.clone(), v.clone(), false),
+            Row::Env(k, v) | Row::Alias(k, v) => (k.clone(), v.clone(), false),
             Row::Add(l) => (l.to_string(), String::new(), false),
         }
     }
@@ -383,7 +477,7 @@ impl Editor {
         match r {
             Row::Setting(s) => (s.help.into(), match s.kind {
                 Kind::Bool => "Enter: switch", Kind::Int { .. } | Kind::Float { .. } => "Left/Right: change   Enter: type a number",
-                Kind::Choice(_) => "Left/Right: change   Enter: choose", Kind::Theme => "Left/Right: next theme   Enter: choose", _ => "Enter: change",
+                Kind::Choice(_) => "Left/Right: change   Enter: choose", Kind::Theme => "Left/Right: next theme   Enter: choose", Kind::Shell | Kind::Font => "Enter: choose", _ => "Enter: change",
             }),
             Row::Color(..) => ("Overrides this one color of the theme.".into(), "Enter: type a color"),
             Row::Key(_, a, own) => (match (a.as_str(), own) {
@@ -391,6 +485,9 @@ impl Editor {
                 (_, true) => "Set by you.".into(), _ => "Built in.".into(),
             }, "Enter: change action   d: turn off   a: add"),
             Row::Env(..) => ("Given to programs in new tabs.".into(), "Enter: change   d: delete   a: add"),
+            Row::Alias(..) => ("A short name for a command in whish.".into(), "Enter: change   d: delete   a: add"),
+            Row::Add(_) if self.page == SHELL_PAGE && !self.has_whish => ("Get it with: curl -fsSL https://raw.githubusercontent.com/AaronYTDev/whish/main/install.sh | sh".into(), ""),
+            Row::Add(_) if self.page == SHELL_PAGE => ("A short name for a command in whish.".into(), "Enter: add"),
             Row::Add(_) => (if self.page == 4 { "Runs an action, types text or starts a program." } else { "Given to programs in new tabs." }.into(), "Enter: add"),
         }
     }
@@ -415,9 +512,9 @@ impl Editor {
 
     fn apply(&mut self, s: &Setting, v: Option<Value>) {
         // Resetting writes the default, so that the line and the comments around it stay.
-        let v = v.or_else(|| self.doc.get(s.section, s.key).and(self.default_of(s)));
-        let r = self.doc.put(s.section, s.key, v);
-        let note = match s.key { "shell" => "Saved. Used for new tabs.", "columns" | "rows" => "Saved. Used for new windows.", _ => "Saved." };
+        let v = v.or_else(|| self.get(s.section, s.key).and(self.default_of(s)));
+        let r = self.put(s.section, s.key, v);
+        let note = match s.key { _ if of_whish(s.section).is_some() => "Saved. Used from the next prompt on.", "shell" => "Saved. Used for new tabs.", "columns" | "rows" => "Saved. Used for new windows.", _ => "Saved." };
         self.say(r, note);
     }
 
@@ -458,6 +555,7 @@ impl Editor {
                 v.insert(0, "monospace".into());
                 v
             }
+            Kind::Shell => self.has_whish.then_some("whish").into_iter().chain([LOGIN]).map(String::from).chain(shells()).chain([OTHER.to_string()]).collect(),
             _ => vec![],
         }
     }
@@ -480,6 +578,12 @@ impl Editor {
                 let now = self.value_of(s).map(|v| plain(&v)).unwrap_or_default();
                 match s.kind {
                     Kind::Bool => self.step(s, true),
+                    Kind::Shell => {
+                        let all = self.choices(s.kind);
+                        let at = if now == "login" || (now == "whish" && !self.has_whish) { LOGIN.to_string() }
+                            else { all.iter().find(|a| **a == now || a.ends_with(&format!("/{now}"))).cloned().unwrap_or(OTHER.into()) };
+                        self.list(s.label, all, &at, Goal::Set(*s));
+                    }
                     Kind::Choice(_) | Kind::Theme | Kind::Font => { let all = self.choices(s.kind); self.list(s.label, all, &now, Goal::Set(*s)); }
                     _ => self.text(s.label, &now, Goal::Set(*s)),
                 }
@@ -491,6 +595,7 @@ impl Editor {
             }
             Row::Key(k, a, _) => self.pick_action(k.clone(), a),
             Row::Env(k, v) => self.text(k, v, Goal::EnvValue(k.clone())),
+            Row::Alias(k, v) => self.text(k, v, Goal::AliasValue(k.clone())),
             Row::Add(_) => self.add(),
         }
     }
@@ -499,6 +604,7 @@ impl Editor {
         match self.page {
             4 => self.text("Key, like ctrl+shift+g or alt+f5", "", Goal::KeyName),
             5 => self.text("Name of the variable", "", Goal::EnvName),
+            SHELL_PAGE if self.has_whish => self.text("Short name", "", Goal::AliasName),
             _ => {}
         }
     }
@@ -517,9 +623,10 @@ impl Editor {
             // Deleting a built-in key means turning it off.
             Some(Row::Key(k, _, own)) => {
                 let builtin = DEFAULT_KEYS.iter().any(|d| parse_key(d.0) == parse_key(k));
-                (self.doc.put("keys", k, if builtin || !own { Some("none".into()) } else { None }), if builtin { "Turned off. r brings it back." } else { "Deleted. u undoes it." })
+                (self.put("keys", k, if builtin || !own { Some("none".into()) } else { None }), if builtin { "Turned off. r brings it back." } else { "Deleted. u undoes it." })
             }
-            Some(Row::Env(k, _)) => (self.doc.put("env", k, None), "Deleted. u undoes it."),
+            Some(Row::Env(k, _)) => (self.put("env", k, None), "Deleted. u undoes it."),
+            Some(Row::Alias(k, _)) => (self.put("whish.aliases", k, None), "Deleted. u undoes it."),
             _ => return,
         };
         self.say(r, note);
@@ -528,19 +635,23 @@ impl Editor {
     fn reset(&mut self) {
         let rows = self.rows();
         let r = match rows.get(self.at) {
-            Some(Row::Setting(s)) => match self.default_of(s) { Some(_) => return self.apply(s, None), None => self.doc.put(s.section, s.key, None) },
-            Some(Row::Color(k, _)) => self.doc.put("colors", k, None),
-            Some(Row::Key(k, _, true)) => self.doc.put("keys", k, None),
+            Some(Row::Setting(s)) => match self.default_of(s) { Some(_) => return self.apply(s, None), None => self.put(s.section, s.key, None) },
+            Some(Row::Color(k, _)) => self.put("colors", k, None),
+            Some(Row::Key(k, _, true)) => self.put("keys", k, None),
             _ => return,
         };
         self.say(r, "Back to the default.");
     }
 
     fn undo(&mut self) {
-        match self.doc.undo.pop() {
-            Some(t) => { let r = self.doc.write(t); self.say(r, "Undone."); }
-            None => self.note = Some(("Nothing to undo.".into(), false)),
+        while let Some(own) = self.changes.pop() {
+            let doc = if own { &mut self.whish } else { &mut self.doc };
+            // Changes from outside make the older texts worthless.
+            let Some(t) = doc.undo.pop() else { continue };
+            let r = doc.write(t);
+            return self.say(r, "Undone.");
         }
+        self.note = Some(("Nothing to undo.".into(), false));
     }
 
     /// Finishes a popup. Text that makes no sense keeps it open, with an explanation.
@@ -548,12 +659,17 @@ impl Editor {
         match goal {
             Goal::Set(s) if s.kind == Kind::Color => {
                 let v = parse_value(s.kind, &value)?;
-                let r = self.doc.put(s.section, s.key, v);
+                let r = self.put(s.section, s.key, v);
                 self.say(r, "Saved.");
             }
+            Goal::Set(s) if s.kind == Kind::Shell && value == OTHER => {
+                let now = self.value_of(&s).map(|v| plain(&v)).filter(|n| n != "whish" && n != "login").unwrap_or_default();
+                self.text("Command, like fish -l", &now, Goal::Set(s));
+            }
+            Goal::Set(s) if s.kind == Kind::Shell && value == LOGIN => self.apply(&s, Some("login".into())),
             Goal::Set(s) => {
                 let v = parse_value(s.kind, &value)?;
-                if v.is_none() && self.default_of(&s).is_none() { let r = self.doc.put(s.section, s.key, None); self.say(r, "Saved."); }
+                if v.is_none() && self.default_of(&s).is_none() { let r = self.put(s.section, s.key, None); self.say(r, "Saved."); }
                 else { self.apply(&s, v); }
             }
             Goal::KeyName => {
@@ -573,7 +689,7 @@ impl Editor {
                 if ["send:", "run:"].contains(&value.trim()) { return Err("Write something after the colon".into()); }
                 let action = if value.starts_with("send:") { unescape(&value) } else { value.trim().into() };
                 parse_action(&action).ok_or("There is no such action")?;
-                let r = self.doc.put("keys", &k, Some(action.into()));
+                let r = self.put("keys", &k, Some(action.into()));
                 self.say(r, "Saved.");
             }
             Goal::EnvName => {
@@ -582,7 +698,18 @@ impl Editor {
                 let now = self.doc.get("env", &k).map(plain).unwrap_or_default();
                 self.text(&k.clone(), &now, Goal::EnvValue(k));
             }
-            Goal::EnvValue(k) => { let r = self.doc.put("env", &k, Some(value.into())); self.say(r, "Saved. Used for new tabs."); }
+            Goal::AliasName => {
+                let k = value.trim().to_string();
+                if k.is_empty() || k.contains(|c: char| c.is_whitespace() || c.is_control() || "=|&;<>()'\"\\$`".contains(c)) { return Err("Use a single word without special characters".into()); }
+                let now = self.get("whish.aliases", &k).map(plain).unwrap_or_default();
+                self.text(&format!("Command for {k}"), &now, Goal::AliasValue(k));
+            }
+            Goal::AliasValue(k) => {
+                if value.trim().is_empty() { return Err("Write a command, or press Esc".into()); }
+                let r = self.put("whish.aliases", &k, Some(value.into()));
+                self.say(r, "Saved. Used from the next prompt on.");
+            }
+            Goal::EnvValue(k) => { let r = self.put("env", &k, Some(value.into())); self.say(r, "Saved. Used for new tabs."); }
         }
         Ok(())
     }
@@ -640,13 +767,13 @@ impl Editor {
     /// Handles a key. Returns false to quit.
     fn key(&mut self, k: In) -> bool {
         if self.popup.is_some() { self.popup_key(k); return true; }
-        if self.doc.error.is_some() { return !matches!(k, In::Char('q') | In::Esc | In::Ctrl('c')); }
+        if self.file().error.is_some() && !matches!(k, In::Tab | In::BackTab | In::Char('1'..='7')) { return !matches!(k, In::Char('q') | In::Esc | In::Ctrl('c')); }
         let n = self.rows().len();
         match k {
             In::Char('q') | In::Esc | In::Ctrl('c') => return false,
             In::Tab => self.go(self.page + 1),
             In::BackTab => self.go(self.page + PAGES.len() - 1),
-            In::Char(c @ '1'..='6') => self.go(c as usize - '1' as usize),
+            In::Char(c @ '1'..='7') => self.go(c as usize - '1' as usize),
             In::Up | In::Char('k') | In::Wheel(true) => { self.at = self.at.saturating_sub(1); self.note = None; }
             In::Down | In::Char('j') | In::Wheel(false) => { self.at = (self.at + 1).min(n.saturating_sub(1)); self.note = None; }
             In::PageUp => self.at = self.at.saturating_sub(10),
@@ -695,7 +822,7 @@ impl Editor {
         let mut lines: Vec<String> = vec![];
         let mut cursor = None;
         let (mut help, mut hint, mut footer) = (String::new(), String::new(), "Tab: next page   r: reset   u: undo   e: open file   q: quit");
-        if let Some(e) = &self.doc.error {
+        if let Some(e) = &self.file().error {
             for l in ["The config file has a mistake, so it cannot be edited here.", e, "", "Press e to open the file and fix it, or q to quit."] { lines.push(fit(l, width)); }
             footer = "e: open file   q: quit";
         } else if let Some(p) = &self.popup {
@@ -751,7 +878,7 @@ impl Editor {
             if let Some(r) = rows.get(self.at) { let (a, b) = self.help(r); (help, hint) = (a, b.into()); }
         }
         let title = " wisp settings";
-        let mut path = self.doc.path.to_string_lossy().into_owned();
+        let mut path = self.file().path.to_string_lossy().into_owned();
         if let Some(p) = std::env::var("HOME").ok().filter(|h| h.len() > 1).and_then(|h| path.strip_prefix(&h).map(|p| format!("~{p}"))) { path = p; }
         // The end of a long path matters most.
         let over = path.chars().count().saturating_sub(cols.saturating_sub(title.len() + 3));
@@ -843,7 +970,25 @@ fn open_file(tty: &Tty, path: &Path) -> Result<(), String> {
 
 extern "C" fn on_resize(_: libc::c_int) {}
 
-pub fn run(path: &Path) -> i32 {
+/// `wisp shell COMMAND`
+pub fn set_shell(path: &Path, command: &[String]) -> i32 {
+    let fail = |e: String| { eprintln!("wisp shell: {e}"); 1 };
+    let name = command[0].as_str();
+    let special = command.len() == 1 && name == "login";
+    let found = match name {
+        "whish" => config::find_whish().is_some(),
+        n if n.contains('/') => config::is_program(Path::new(n)),
+        n => std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| config::is_program(&d.join(n))),
+    };
+    if !special && !found { return fail(format!("{name} is not installed")); }
+    let value = match command { [one] => one.as_str().into(), all => Value::Array(all.iter().map(String::as_str).collect::<Array>()) };
+    match Doc::open(path).map_err(|e| e.to_string()).and_then(|mut d| d.put("", "shell", Some(value))) {
+        Ok(()) => { println!("New tabs use {}.", if special { "your login shell".into() } else { command.join(" ") }); 0 }
+        Err(e) => fail(e),
+    }
+}
+
+pub fn run(path: &Path, choose_shell: bool) -> i32 {
     let fail = |e: String| { eprintln!("wisp config: {e}"); 1 };
     let tty = match Tty::open() { Ok(t) => t, Err(e) => return fail(format!("needs a terminal: {e}")) };
     let doc = match Doc::open(path) { Ok(d) => d, Err(e) => { drop(tty); return fail(format!("{}: {e}", path.display())); } };
@@ -851,7 +996,8 @@ pub fn run(path: &Path) -> i32 {
     // SAFETY: an empty handler is safe to run at any time.
     unsafe { libc::signal(libc::SIGWINCH, on_resize as extern "C" fn(libc::c_int) as libc::sighandler_t); }
     let size = |t: &Tty| { let d = t.size(); (d.cols, d.rows) };
-    let mut ed = Editor::new(doc, size(&tty));
+    let mut ed = Editor::new(doc, Doc::open_later(&whish_path(), WHISH_CONFIG), config::find_whish().is_some(), size(&tty));
+    if choose_shell { ed.go(SHELL_PAGE); ed.activate(); }
     let _ = tty.write(ENTER);
     let mut buf = vec![];
     'main: loop {
@@ -862,11 +1008,16 @@ pub fn run(path: &Path) -> i32 {
         };
         let Ok(more) = tty.read(&mut buf, wait) else { break };
         if ed.reset_colors_at.is_some_and(|t| t <= Instant::now()) { ed.reset_colors_at = None; let _ = tty.write(RESET_COLORS.as_bytes()); }
+        ed.whish.refresh();
         if ed.doc.refresh() { ed.cfg = Editor::effective(&ed.doc.path); }
         for k in keys(&mut buf, !more) {
             if k == In::Char('e') && ed.popup.is_none() {
-                let r = open_file(&tty, &ed.doc.path);
+                let file = ed.file();
+                let (path, text) = (file.path.clone(), file.text.clone());
+                if !path.exists() { if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); } let _ = std::fs::write(&path, text); }
+                let r = open_file(&tty, &path);
                 ed.doc.refresh();
+                ed.whish.refresh();
                 ed.say(r, "");
                 ed.note = ed.note.take().filter(|n| n.1);
                 continue;
@@ -883,13 +1034,13 @@ pub fn run(path: &Path) -> i32 {
 mod tests {
     use super::*;
 
-    fn all() -> impl Iterator<Item = &'static Setting> { APPEARANCE.iter().chain(WINDOW).chain(BEHAVIOR) }
+    fn all() -> impl Iterator<Item = &'static Setting> { APPEARANCE.iter().chain(WINDOW).chain(BEHAVIOR).chain([&SHELL]) }
 
     fn editor(name: &str, text: &str) -> Editor {
         let dir = std::env::temp_dir().join(format!("wisp-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.toml"), text).unwrap();
-        Editor::new(Doc::open(&dir.join("config.toml")).unwrap(), (100, 30))
+        Editor::new(Doc::open(&dir.join("config.toml")).unwrap(), Doc::open_later(&dir.join("whish/config.toml"), WHISH_CONFIG), true, (100, 30))
     }
     fn send(e: &mut Editor, keys_: &str) { let mut b = keys_.as_bytes().to_vec(); for k in keys(&mut b, true) { assert!(e.key(k)); e.draw(); } }
     fn text(e: &Editor) -> String { std::fs::read_to_string(&e.doc.path).unwrap() }
@@ -907,7 +1058,11 @@ mod tests {
             for (s, k) in keys { assert!(all().any(|x| (x.section, x.key) == (s, k)), "{s}.{k} is missing from the menu"); }
         }
         let e = editor("agree", "");
-        for s in all().filter(|s| s.key != "shell") { assert!(e.default_of(s).is_some(), "{} is missing from the shipped config", s.key); }
+        for s in all().chain(WHISH) { assert!(e.default_of(s).is_some(), "{} is missing from the shipped config", s.key); }
+        for (name, item) in WHISH_CONFIG.parse::<DocumentMut>().unwrap().iter().filter(|(n, _)| !["aliases", "env"].contains(n)) {
+            let keys: Vec<(String, &str)> = match item.as_table() { Some(t) => t.iter().map(|(k, _)| (format!("whish.{name}"), k)).collect(), None => vec![("whish".into(), name)] };
+            for (s, k) in keys { assert!(WHISH.iter().any(|x| (x.section, x.key) == (s.as_str(), k)), "{s}.{k} is missing from the menu"); }
+        }
         // Both ends of every range must be accepted by the real parser.
         for s in all() {
             let ends: Vec<Value> = match s.kind {
@@ -969,18 +1124,61 @@ mod tests {
     #[test]
     fn shell_line_and_sparse_files() {
         let mut e = editor("shell", "# mine\n[font]\nsize = 9\n");
-        send(&mut e, "3\rfish -l 'a b'\r");
+        send(&mut e, "7\ranother\rfish -l 'a b'\r");
         assert_eq!(e.cfg.shell.as_ref().unwrap(), &["fish", "-l", "a b"]);
         assert_eq!(e.describe(&e.rows()[0]).1, "fish -l 'a b'");
-        send(&mut e, "\r\x15\r");
-        assert_eq!(e.cfg.shell, None);
+        send(&mut e, "\rlogin\r");
+        assert_eq!(e.cfg.shell.as_ref().unwrap(), &["login"]);
+        assert_eq!(e.describe(&e.rows()[0]).1, "your login shell");
+        send(&mut e, "\rwhish\r");
+        assert_eq!(e.cfg.shell.as_ref().unwrap(), &["whish"]);
+        assert!(!e.whish.path.exists());
         send(&mut e, "1jj\x1b[D");
-        assert!(text(&e).starts_with("# mine\n[font]\nsize = 8.5\n"), "{}", text(&e));
+        assert!(text(&e).contains("# mine\n[font]\nsize = 8.5\n"), "{}", text(&e));
         send(&mut e, "2jr");
         assert!(!text(&e).contains("tab_buttons"));
         done(e);
         assert!(words("a 'b").is_err());
         assert_eq!(words("a \"b c\" d\\ e ''").unwrap(), ["a", "b c", "d e", ""]);
+    }
+
+    #[test]
+    fn settings_of_whish() {
+        let mut e = editor("whish", DEFAULT_CONFIG);
+        let whish = |e: &Editor| std::fs::read_to_string(&e.whish.path).unwrap_or_default();
+        send(&mut e, "7j\x1b[C"); // normal -> strict
+        assert_eq!(whish(&e), WHISH_CONFIG.replace("level = \"normal\" ", "level = \"strict\" "));
+        send(&mut e, "j\r'docker rm' rm\r");
+        assert!(whish(&e).contains("ask = [\"docker rm\", \"rm\"] "), "{}", whish(&e));
+        send(&mut e, "1j\x1b[B\x1b[C"); // a change in wisp's own file in between
+        assert_ne!(text(&e), DEFAULT_CONFIG);
+        send(&mut e, "u");
+        assert_eq!(text(&e), DEFAULT_CONFIG);
+        send(&mut e, "u");
+        assert!(whish(&e).contains("ask = [] "));
+        send(&mut e, "u");
+        assert_eq!(whish(&e), WHISH_CONFIG);
+        send(&mut e, "7agst\rgit status\r");
+        assert!(whish(&e).contains("gst = \"git status\""));
+        send(&mut e, "\x1b[Fd");
+        assert_eq!(whish(&e), WHISH_CONFIG);
+        let i = e.rows().iter().position(|r| matches!(r, Row::Setting(s) if s.key == "symbol")).unwrap();
+        e.at = i;
+        send(&mut e, "\r\x15> \r");
+        assert!(whish(&e).contains("symbol = \"> \""));
+        e.at = e.rows().iter().position(|r| matches!(r, Row::Setting(s) if s.kind == Kind::Ink)).unwrap();
+        send(&mut e, "\r\x15purplish\r");
+        assert!(matches!(&e.popup, Some(Popup::Text { error: Some(_), .. })));
+        send(&mut e, "\x15#00ff00\r");
+        assert!(whish(&e).contains("command = \"#00ff00\""));
+        std::fs::write(&e.whish.path, "a = = 1").unwrap();
+        assert!(e.whish.refresh() && e.draw().contains("mistake"));
+        send(&mut e, "1");
+        assert!(!e.draw().contains("mistake"));
+        e.has_whish = false;
+        send(&mut e, "7");
+        assert!(e.draw().contains("not installed"));
+        done(e);
     }
 
     #[test]
@@ -1024,7 +1222,7 @@ mod tests {
     #[test]
     fn draws_at_any_size() {
         let mut e = editor("sizes", DEFAULT_CONFIG);
-        for w in (1..130).step_by(7) { for h in 1..40 { e.size = (w, h); for p in 0..6 {
+        for w in (1..130).step_by(7) { for h in 1..40 { e.size = (w, h); for p in 0..7 {
             e.go(p);
             e.at = 99;
             let s = e.draw();

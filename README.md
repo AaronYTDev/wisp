@@ -11,8 +11,9 @@ curl -fsSL https://raw.githubusercontent.com/AaronYTDev/wisp/main/install.sh | s
 ```
 
 This downloads the binary of the [latest release](https://github.com/AaronYTDev/wisp/releases/latest)
-(x86_64 or aarch64, glibc 2.35 or newer), installs it to `~/.local/bin` and adds a menu entry. It needs
-no root. Run it again to update.
+(x86_64 or aarch64, glibc 2.35 or newer), installs it to `~/.local/bin` and adds a menu entry. It also
+installs [whish](https://github.com/AaronYTDev/whish), the shell made for wisp. It needs no root. Run it
+again to update.
 
 To build the newest source instead, add `--source` or `-s`. This takes a few minutes and needs
 [Rust](https://rustup.rs) 1.91 or newer and a C compiler:
@@ -27,7 +28,7 @@ GitHub also builds binaries of every change: open the latest run on the
 [Actions page](https://github.com/AaronYTDev/wisp/actions/workflows/build.yml) and download one under
 Artifacts (needs a GitHub login).
 
-To uninstall, delete `~/.local/bin/wisp`, `~/.local/share/applications/wisp.desktop` and `~/.config/wisp`.
+To uninstall, delete `~/.local/bin/wisp`, `~/.local/bin/whish`, `~/.config/whish`, `~/.local/share/applications/wisp.desktop` and `~/.config/wisp`.
 
 ## Customizing
 
@@ -59,6 +60,23 @@ Serpantinum. The theme list shows this theme once Serpantinum has made its color
 "ctrl+shift+b" = "run:firefox"         # start something
 "f11" = "none"                         # unbind
 ```
+
+## Shell
+
+New tabs run [whish](https://github.com/AaronYTDev/whish), a small, fast shell that asks before it runs
+dangerous commands such as `rm`. Its settings are on the page Shell of the settings. Without whish, tabs
+run your login shell.
+
+To use another shell:
+
+```sh
+wisp shell            # choose from a list
+wisp shell fish       # or name one; `login` is your login shell, `whish` the default
+```
+
+This only affects wisp, not the rest of the system.
+
+![The page Shell in the settings](docs/shell.png)
 
 ## Images
 
@@ -103,7 +121,7 @@ selection. Ctrl+click opens a link. Hold Shift to select inside programs that us
 | `src/font.rs`, `src/boxdraw.rs` | glyphs, font fallback, emoji, gapless borders |
 | `src/input.rs` | keys, mouse, paste, link detection |
 | `src/config.rs` | settings, themes, key bindings |
-| `src/tui.rs`, `src/img.rs` | `wisp config` and `wisp img` |
+| `src/tui.rs`, `src/img.rs` | `wisp config`, `wisp shell` and `wisp img` |
 
 Tests: `cargo test`. `FUZZ=4000 cargo test hostile` sends more random image commands than usual.
 

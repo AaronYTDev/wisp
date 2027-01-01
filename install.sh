@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs wisp for the current user. No root needed.
+# Installs wisp and its shell, whish, for the current user. No root needed.
 # Downloads the binary of the latest release. With --source (-s) it builds wisp instead: from the
 # copy of the source this script is in, or, when run on its own, from the newest source on GitHub.
 # Arguments after --source go to cargo, such as: ./install.sh --source --features wayland
@@ -95,6 +95,10 @@ Categories=System;TerminalEmulator;
 StartupWMClass=wisp
 D
 echo "Installed $version to $bin/wisp"
+# whish is the shell that wisp uses unless told otherwise. Without it, wisp uses the login shell.
+if ! { curl -fsSL -o "$tmp/whish.sh" https://raw.githubusercontent.com/AaronYTDev/whish/main/install.sh && sh "$tmp/whish.sh" ${source:+--source}; }; then
+    echo "Note: whish, the shell made for wisp, could not be installed. wisp uses your login shell instead." >&2
+fi
 case ":$PATH:" in *":$bin:"*) ;; *) echo "Note: $bin is not in your PATH yet; log out and in, or add it." ;; esac
 }
 

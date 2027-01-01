@@ -81,6 +81,19 @@ pub fn default_path() -> PathBuf {
     base.join("wisp/config.toml")
 }
 
+/// Where whish is: wisp's own shell, which is a separate program.
+pub fn find_whish() -> Option<String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // Started from a menu, wisp may not have ~/.local/bin in its PATH.
+    let near = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin"));
+    std::env::split_paths(&path).chain(near).chain(home).map(|d| d.join("whish")).find(|p| is_program(p)).and_then(|p| p.into_os_string().into_string().ok())
+}
+pub fn is_program(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 fn themes_dir(config: &Path) -> PathBuf {
     config.parent().unwrap_or(Path::new(".")).join("themes")
 }
@@ -331,6 +344,16 @@ fn merge(into: &mut Table, from: Table) {
 }
 
 impl Config {
+    /// The command for new tabs. `None` stands for the login shell.
+    pub fn shell_command(&self) -> Option<Vec<String>> {
+        match self.shell.as_deref() {
+            None => find_whish().map(|w| vec![w]),
+            Some([one]) if one == "login" => None,
+            Some([first, rest @ ..]) if first == "whish" => find_whish().map(|w| [vec![w], rest.to_vec()].concat()),
+            Some(all) => Some(all.to_vec()),
+        }
+    }
+
     /// Loads the file, then applies `-o key=value` overrides on top.
     /// `Err` means the file isn't valid TOML at all, so a running wisp can keep its old settings.
     pub fn load(path: &Path, overrides: &[String]) -> Result<(Config, Vec<String>), (String, Config)> {
@@ -425,8 +448,8 @@ impl Config {
         let colors = root.remove("colors");
         let mut s = Section { name: "", table: root, warn };
         s.get("theme", "a theme name", &mut c.theme_name, |v| v.as_str().map(String::from));
-        s.get("shell", "a command like [\"fish\", \"-l\"]", &mut c.shell, |v| match v {
-            Value::String(p) => Some(Some(vec![p.clone()])),
+        s.get("shell", "a program like \"fish\", or a command like [\"fish\", \"-l\"]", &mut c.shell, |v| match v {
+            Value::String(p) => (!p.trim().is_empty()).then(|| Some(vec![p.clone()])),
             _ => v.as_array()?.iter().map(|a| a.as_str().map(String::from)).collect::<Option<Vec<_>>>()
                 .filter(|v| !v.is_empty()).map(Some),
         });
@@ -472,6 +495,14 @@ mod tests {
         let (c, w) = parse("theme='nope'\n[font]\nsize='big'\nfoo=1\n[colors]\nred='zzz'\n[keys]\n'hyper+x'='copy'\n'ctrl+x'='fly'");
         assert_eq!(c.font_size, 11.0);
         assert_eq!(w.len(), 6, "{w:?}");
+    }
+
+    #[test]
+    fn shells() {
+        assert_eq!(parse("shell='login'").0.shell_command(), None);
+        assert_eq!(parse("shell=['fish','-l']").0.shell_command().unwrap(), ["fish", "-l"]);
+        assert_eq!(parse("").0.shell_command(), parse("shell='whish'").0.shell_command());
+        assert_eq!(parse("shell=[]").1.len() + parse("shell=''").1.len(), 2);
     }
 
     #[test]

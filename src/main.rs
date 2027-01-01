@@ -19,6 +19,7 @@ const HELP: &str = "wisp - a lightweight, fast, easily customizable terminal
 
 Usage: wisp [options] [-e command [args...]]
        wisp config             change settings in the terminal
+       wisp shell [COMMAND...] choose the shell for new tabs, from a list or by name
        wisp img FILE...        show images in the terminal
 
   -e, --command CMD...     run a command instead of the shell (must be last)
@@ -60,7 +61,7 @@ fn forget_parent_terminal() {
 fn main() {
     let mut args = Args { config: config::default_path(), overrides: vec![], command: None, directory: None };
     let (mut list, mut check, mut custom) = (false, false, false);
-    let mut settings = false;
+    let (mut settings, mut shell) = (false, None);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| fail(&format!("{a} needs a value")));
@@ -79,6 +80,7 @@ fn main() {
             }
             "img" => std::process::exit(img::run(it)),
             "config" => settings = true,
+            "shell" => shell = Some(it.by_ref().collect::<Vec<_>>()),
             _ => fail(&format!("unknown option {a:?}, try --help")),
         }
     }
@@ -99,7 +101,12 @@ fn main() {
         if let Some(dir) = args.config.parent() { let _ = std::fs::create_dir_all(dir.join("themes")); }
         let _ = std::fs::write(&args.config, config::DEFAULT_CONFIG);
     }
-    if settings { std::process::exit(tui::run(&args.config)); }
+    match shell {
+        Some(s) if !s.is_empty() => std::process::exit(tui::set_shell(&args.config, &s)),
+        Some(_) => std::process::exit(tui::run(&args.config, true)),
+        None => {}
+    }
+    if settings { std::process::exit(tui::run(&args.config, false)); }
     forget_parent_terminal();
     if let Err(e) = app::run(args) { fail(&e); }
 }

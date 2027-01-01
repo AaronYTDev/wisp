@@ -312,7 +312,7 @@ impl App {
 
     fn new_tab(&mut self, run: Option<Vec<String>>) -> Result<(), String> {
         let first = self.tabs.is_empty();
-        let command = if run.is_some() { run } else if first { self.args.command.clone() } else { None }.or(self.cfg.shell.clone());
+        let command = if run.is_some() { run } else if first { self.args.command.clone() } else { None }.or_else(|| self.cfg.shell_command());
         let mut env = self.cfg.env.clone();
         for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "wisp"),
             ("TERM_PROGRAM_VERSION", VERSION), ("WISP", VERSION)] {

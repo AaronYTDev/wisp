@@ -1,0 +1,51 @@
+# The settings of whish as it ships them, for the page Shell. Keep in step with assets/default.toml there.
+# whish configuration. Changes apply at the next prompt.
+# In wisp there are menus for this: press Ctrl+, and open the page Shell.
+# Every setting is optional; delete a line to get its default back.
+# Commands to run when whish starts go into init.sh, in the folder of this file.
+
+# Folders to search for programs, in front of those in $PATH.
+path = ["~/.local/bin"]
+greeting = ""              # text shown when whish starts
+auto_cd = true             # a folder's name alone goes there
+
+[prompt]
+# {dir} {path} {user} {host} {git} {venv} {jobs} {time} {status} {symbol} {newline}
+# Those that have nothing to say disappear. {git} to {status} bring their own space.
+# Colors: {red} {bright_blue} {#ff8800} {bold} {dim} {reset}
+format = "{bold}{blue}{dir}{reset}{magenta}{git}{cyan}{venv}{yellow}{jobs}{time}{red}{status}{reset} {symbol} "
+symbol = "$"               # red after a command that failed
+title = true               # show the folder or command in the tab
+
+[guard]
+# Asks before commands that destroy something, such as rm, git reset --hard or a fork bomb.
+level = "normal"           # "normal", "strict" (also before replacing files) or "off"
+ask = []                   # more commands to ask about, e.g. ["kubectl delete", "docker rm"]
+allow = []                 # commands not to ask about, e.g. ["git push -f", "curl | sh"]
+
+[editor]
+suggestions = true         # show the rest of an earlier command; Right takes it
+highlight = true           # color commands while typing
+
+[history]
+size = 10000               # commands to remember, 0 for none
+ignore_space = true        # do not remember commands that start with a space
+
+# Names like "green" or "bright_black", or "#ff8800".
+[colors]
+command = "green"
+error = "red"              # a command that does not exist
+string = "yellow"
+option = "cyan"
+suggestion = "bright_black"
+
+# Short names for commands.
+[aliases]
+ls = "ls --color=auto"
+grep = "grep --color=auto"
+ll = "ls -lh"
+la = "ls -lhA"
+
+# Variables for programs.
+[env]
+# EDITOR = "nano"
