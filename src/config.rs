@@ -14,6 +14,8 @@ const BUILTIN: &[(&str, &str)] = themes![
     "wisp", "catppuccin-mocha", "catppuccin-latte", "gruvbox-dark", "nord",
     "dracula", "tokyo-night", "solarized-dark", "rose-pine",
 ];
+/// Follows the colors of the Serpantinum desktop shell, which makes them from the wallpaper with Matugen.
+pub const SERPANTINUM: &str = "serpantinum";
 pub const NAMES: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +87,7 @@ fn themes_dir(config: &Path) -> PathBuf {
 
 pub fn theme_names(config: &Path) -> Vec<String> {
     let mut v: Vec<String> = BUILTIN.iter().map(|t| t.0.to_string()).collect();
+    if serpantinum_palette().is_file() { v.push(SERPANTINUM.into()); }
     let mut own: Vec<String> = std::fs::read_dir(themes_dir(config)).into_iter().flatten().flatten()
         .filter_map(|e| e.file_name().to_str()?.strip_suffix(".toml").map(String::from))
         .filter(|n| !v.contains(n)).collect();
@@ -168,6 +171,51 @@ fn read_colors(s: &mut Section, t: &mut Theme) {
     }
 }
 
+/// Where Serpantinum keeps its current colors. It replaces this file whenever they change, both for
+/// colors made from the wallpaper and for its fixed presets.
+pub fn serpantinum_palette() -> PathBuf {
+    let dir = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    dir("QS_STATE_DIR").unwrap_or_else(|| {
+        dir("XDG_STATE_HOME").unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")).join(SERPANTINUM)
+    }).join("matugen/palette.json")
+}
+
+/// Uses the Material colors the way Serpantinum's own themes for other terminals do.
+fn read_serpantinum(text: &str) -> Result<Theme, String> {
+    let json: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let find = |name: &str| {
+        let c = &json["colors"][name]["default"];
+        parse_color(c["color"].as_str().or(c["hex"].as_str())?)
+    };
+    let get = |name: &str| find(name).ok_or(format!("color {name} is missing"));
+    // Matugen itself has no terminal colors; Serpantinum then uses these instead.
+    let term = |name: &str, other: &str| find(name).map_or_else(|| get(other), Ok);
+    let (fg, bg, surface) = (get("on_surface")?, get("surface_container")?, get("surface_variant")?);
+    let mut selection = get("secondary_container")?;
+    // Serpantinum changes the color of selected text too. Wisp keeps it, so it must stay readable.
+    if contrast(fg, selection) < 3.0 { selection = surface; }
+    let primary = get("primary")?;
+    Ok(Theme {
+        fg, bg, selection, cursor: primary, accent: primary,
+        ansi: [
+            surface, get("error")?, term("term_green", "primary")?, term("term_yellow", "tertiary")?,
+            term("term_blue", "secondary")?, term("term_magenta", "primary_container")?, term("term_cyan", "secondary_container")?, get("on_surface_variant")?,
+            get("outline")?, get("error_container")?, term("term_bright_green", "primary_fixed")?, term("term_bright_yellow", "tertiary_fixed")?,
+            term("term_bright_blue", "secondary_fixed")?, term("term_bright_magenta", "inverse_primary")?, term("term_bright_cyan", "tertiary_container")?, fg,
+        ],
+    })
+}
+
+/// Contrast ratio as defined by WCAG, from 1 to 21.
+fn contrast(a: u32, b: u32) -> f32 {
+    let lum = |c: u32| {
+        let f = |shift: u32| { let v = (c >> shift & 255) as f32 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+        0.2126 * f(16) + 0.7152 * f(8) + 0.0722 * f(0) + 0.05
+    };
+    let (a, b) = (lum(a), lum(b));
+    a.max(b) / a.min(b)
+}
+
 pub fn load_theme(name: &str, config: &Path, warn: &mut Vec<String>) -> Theme {
     let mut theme = Theme { fg: 0xd7dae0, bg: 0x14161b, cursor: 0x8ab4f8, selection: 0x2f3a4f, accent: 0x8ab4f8, ansi: [0; 16] };
     let mut apply = |text: &str, warn: &mut Vec<String>| match text.parse::<Table>() {
@@ -183,6 +231,13 @@ pub fn load_theme(name: &str, config: &Path, warn: &mut Vec<String>) -> Theme {
     let plain = !name.contains('/');
     match std::fs::read_to_string(themes_dir(config).join(format!("{name}.toml"))) {
         Ok(text) if plain => apply(&text, warn),
+        _ if name == SERPANTINUM => {
+            let path = serpantinum_palette();
+            match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| read_serpantinum(&t)) {
+                Ok(t) => theme = t,
+                Err(e) => warn.push(format!("theme {name}: {}: {e}", path.display())),
+            }
+        }
         _ => match BUILTIN.iter().find(|t| t.0 == name) {
             Some(t) => apply(t.1, warn),
             None => warn.push(format!("theme {name:?} not found")),
@@ -426,6 +481,32 @@ mod tests {
         let (c, _) = parse("[keys]\n'ctrl+shift+c'='none'\n'alt+g'='send:git\\n'");
         assert_eq!(c.keys[&parse_key("ctrl+shift+c").unwrap()], Action::None);
         assert_eq!(c.keys[&parse_key("alt+g").unwrap()], Action::Send("git\\n".into()));
+    }
+
+    #[test]
+    fn serpantinum_colors() {
+        let entry = |(n, c): &(&str, &str)| format!("\"{n}\":{{\"dark\":{{\"color\":\"#000000\"}},\"default\":{{\"color\":\"{c}\"}}}}");
+        let json = |c: &[(&str, &str)]| format!("{{\"colors\":{{{}}},\"mode\":\"dark\"}}", c.iter().map(entry).collect::<Vec<_>>().join(","));
+        let mut c = vec![
+            ("on_surface", "#e0e0f0"), ("surface_container", "#1e1e28"), ("surface_variant", "#45464f"), ("secondary_container", "#3e4565"),
+            ("primary", "#000001"), ("error", "#000002"), ("tertiary", "#000003"), ("secondary", "#000004"), ("primary_container", "#000005"),
+            ("on_surface_variant", "#000007"), ("outline", "#000008"), ("error_container", "#000009"), ("primary_fixed", "#00000a"),
+            ("tertiary_fixed", "#00000b"), ("secondary_fixed", "#00000c"), ("inverse_primary", "#00000d"), ("tertiary_container", "#00000e"),
+        ];
+        // Straight from Matugen.
+        let t = read_serpantinum(&json(&c)).unwrap();
+        assert_eq!((t.fg, t.bg, t.cursor, t.accent, t.selection), (0xe0e0f0, 0x1e1e28, 1, 1, 0x3e4565));
+        assert_eq!(t.ansi, [0x45464f, 2, 1, 3, 4, 5, 0x3e4565, 7, 8, 9, 10, 11, 12, 13, 14, 0xe0e0f0]);
+        // From a preset, which has terminal colors and may have a selection as bright as the text.
+        c[3].1 = "#f9e2af";
+        c.extend([("term_green", "#00ff00"), ("term_bright_cyan", "#00ffff")]);
+        let t = read_serpantinum(&json(&c)).unwrap();
+        assert_eq!((t.ansi[2], t.ansi[14], t.selection), (0x00ff00, 0x00ffff, 0x45464f));
+        // Older files say "hex".
+        assert_eq!(read_serpantinum(&json(&c).replace("\"color\"", "\"hex\"")).unwrap(), t);
+        c.remove(0);
+        assert_eq!(read_serpantinum(&json(&c)).unwrap_err(), "color on_surface is missing");
+        for bad in ["", "{", "[]", "{\"colors\":3}"] { assert!(read_serpantinum(bad).is_err()); }
     }
 
     #[test]

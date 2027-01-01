@@ -5,6 +5,7 @@
 
 # Built in: wisp, catppuccin-mocha, catppuccin-latte, gruvbox-dark, nord,
 #           dracula, tokyo-night, solarized-dark, rose-pine
+# "serpantinum" follows the wallpaper colors of the Serpantinum desktop shell as they change.
 # Your own: put NAME.toml in the themes/ folder beside this file, then use its name.
 # Ctrl+Shift+Y previews the next theme.
 theme = "wisp"

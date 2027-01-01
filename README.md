@@ -37,6 +37,11 @@ Try a setting without editing anything: `wisp -o theme=nord -o font.size=14 -o w
 
 **Your own theme:** copy a file from `themes/` to `~/.config/wisp/themes/NAME.toml`, edit it, and set `theme = "NAME"`.
 
+**Colors from your wallpaper:** with the [Serpantinum](https://github.com/ilyamiro/serpantinum) desktop
+shell, set `theme = "serpantinum"`. Wisp then uses its Matugen colors, or its preset, in the same way
+as Serpantinum's themes for other terminals, and changes along with them. Nothing has to be set up in
+Serpantinum. The theme list shows this theme once Serpantinum has made its colors.
+
 **Your own keys:**
 
 ```toml

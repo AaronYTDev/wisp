@@ -38,7 +38,7 @@ use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId}
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BLINK: Duration = Duration::from_millis(530);
 
-enum UserEvent { Term(u64, Event), ConfigChanged }
+enum UserEvent { Term(u64, Event), ConfigChanged, SerpantinumChanged }
 
 /// Forwards terminal events to the UI thread. Redraw requests are merged until the next frame,
 /// so heavy output cannot flood the event queue.
@@ -196,12 +196,17 @@ pub fn run(args: Args) -> Result<(), String> {
     let watch_proxy = proxy.clone();
     let watcher = args.config.parent().and_then(|dir| {
         use notify::{RecursiveMode, Watcher};
+        let palette = config::serpantinum_palette();
+        let colors = palette.parent().map(PathBuf::from);
         let mut w = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
             let toml = |p: &PathBuf| p.extension().is_some_and(|x| x == "toml");
-            if e.is_ok_and(|e| !e.kind.is_access() && e.paths.iter().any(toml)) { let _ = watch_proxy.send_event(UserEvent::ConfigChanged); }
+            let Some(e) = e.ok().filter(|e| !e.kind.is_access()) else { return };
+            if e.paths.iter().any(toml) { let _ = watch_proxy.send_event(UserEvent::ConfigChanged); }
+            if e.paths.contains(&palette) { let _ = watch_proxy.send_event(UserEvent::SerpantinumChanged); }
         }).ok()?;
         w.watch(dir, RecursiveMode::NonRecursive).ok()?;
         let _ = w.watch(&dir.join("themes"), RecursiveMode::NonRecursive);
+        if let Some(d) = colors { let _ = w.watch(&d, RecursiveMode::NonRecursive); }
         // The file may be a link into a dotfiles folder.
         if let Ok(real) = args.config.canonicalize() && let Some(d) = real.parent().filter(|d| *d != dir) { let _ = w.watch(d, RecursiveMode::NonRecursive); }
         Some(w)
@@ -1085,6 +1090,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Term(id, e) => self.term_event(id, e, el),
             // Editors save in several steps; wait for them to finish.
             UserEvent::ConfigChanged => self.reload_at = Some(Instant::now() + Duration::from_millis(60)),
+            UserEvent::SerpantinumChanged => if self.cfg.theme_name == config::SERPANTINUM { self.reload_at = Some(Instant::now() + Duration::from_millis(60)); },
         }
     }
 

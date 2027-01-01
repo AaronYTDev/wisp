@@ -404,6 +404,9 @@ impl Editor {
         self.at = self.at.min(self.rows().len().saturating_sub(1));
         let room = self.size.1.saturating_sub(HEAD + FOOT).max(1);
         self.top = self.top.min(self.at).max((self.at + 1).saturating_sub(room));
+        // An open list has one line less, for its title.
+        let room = self.size.1.saturating_sub(HEAD + FOOT + 1).max(1);
+        if let Some(Popup::List { at, top, .. }) = &mut self.popup { *top = (*top).min(*at).max((*at + 1).saturating_sub(room)); }
     }
 
     fn go(&mut self, page: usize) { self.page = page % PAGES.len(); (self.at, self.top, self.note) = (0, 0, None); }
@@ -622,7 +625,6 @@ impl Editor {
                     In::Click(_, y) => if let Some((_, Zone::Item(i))) = self.zones.iter().find(|z| z.0 == y) { *at = *i; chosen = rows.get(*i).cloned(); },
                     _ => {}
                 }
-                *top = (*top).min(*at).max((*at + 1).saturating_sub(room));
             }
         }
         if let Some(v) = chosen {
@@ -1004,6 +1006,18 @@ mod tests {
         assert_eq!(text(&e), "a = = 1\n");
         std::fs::write(&e.doc.path, "theme = \"nord\"\n").unwrap();
         assert!(e.doc.refresh() && e.doc.error.is_none());
+        done(e);
+    }
+
+    #[test]
+    fn lists_open_at_the_current_value() {
+        let mut e = editor("scroll", "theme = \"rose-pine\"\n");
+        for h in 10..30 {
+            e.size = (80, h);
+            e.activate();
+            assert!(e.draw().contains("\x1b[7m rose-pine"), "{h} rows");
+            e.popup = None;
+        }
         done(e);
     }
 
