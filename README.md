@@ -2,7 +2,17 @@
 
 A lightweight, fast, easily customizable terminal for Linux.
 
-    ./install.sh        # installs to ~/.local/bin and adds a menu entry
+![An image shown in wisp, with tabs above it](docs/images.png)
+
+## Installing
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AaronYTDev/wisp/main/install.sh | sh
+```
+
+This downloads the source, builds it (a few minutes), installs wisp to `~/.local/bin` and adds a menu
+entry. It needs no root, but does need [Rust](https://rustup.rs) 1.91 or newer and a C compiler. Run
+it again to update. From a copy of the source, run `./install.sh` instead.
 
 To uninstall, delete `~/.local/bin/wisp`, `~/.local/share/applications/wisp.desktop` and `~/.config/wisp`.
 
@@ -10,6 +20,10 @@ To uninstall, delete `~/.local/bin/wisp`, `~/.local/share/applications/wisp.desk
 
 Press **Ctrl+,** or run `wisp config`. Every change is saved and applied at once; `u` undoes it.
 The theme list previews each theme as you move through it.
+
+| Settings | Themes |
+|---|---|
+| ![The settings editor](docs/settings.png) | ![Choosing a theme with a live preview](docs/themes.png) |
 
 The editor changes `~/.config/wisp/config.toml` and keeps your comments. You can also edit that file
 yourself (`e` in the editor opens it): changes apply when you save, and every setting is explained

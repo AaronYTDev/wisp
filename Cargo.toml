@@ -2,6 +2,7 @@
 name = "wisp"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.91"
 description = "A lightweight, fast, easily customizable terminal"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/AaronYTDev/wisp"
