@@ -1,0 +1,72 @@
+# wisp configuration. Changes apply the moment you save this file.
+# Prefer menus? Press Ctrl+, in wisp or run `wisp config`.
+# Every setting is optional; delete a line to get its default back.
+# A mistake here never stops wisp from starting: it shows a message instead.
+
+# Built in: wisp, catppuccin-mocha, catppuccin-latte, gruvbox-dark, nord,
+#           dracula, tokyo-night, solarized-dark, rose-pine
+# Your own: put NAME.toml in the themes/ folder beside this file, then use its name.
+# Ctrl+Shift+Y previews the next theme.
+theme = "wisp"
+
+# Program to run instead of your login shell, e.g. ["fish", "-l"]
+# shell = ["/bin/bash"]
+
+[font]
+family = "monospace"       # any installed font; see `fc-list :spacing=mono family`
+size = 11.0                # points
+line_height = 1.0          # 1.2 = 20% more space between lines
+bold_is_bright = false     # bold text also uses the bright colors
+
+[window]
+columns = 100
+rows = 30
+padding = 8                # pixels around the text
+opacity = 1.0              # 0.0 to 1.0; only the background becomes see-through
+decorations = true         # false hides the title bar
+tab_bar = "auto"           # "auto" (only with 2+ tabs), "always" or "never"
+tab_buttons = true         # x on every tab closes it, + opens a new one
+max_fps = 120
+
+[cursor]
+style = "block"            # "block", "beam" or "underline"
+blink = false
+
+[scroll]
+history = 10000            # lines kept per tab
+wheel_lines = 3            # lines per wheel notch
+
+[behavior]
+copy_on_select = false     # also copy selections to the main clipboard
+bell = "urgent"            # "urgent" flags the window when unfocused, or "none"
+confirm_close = true       # ask before closing a tab where a program is running
+
+[images]
+enabled = true             # show pictures in the terminal; try `wisp img FILE`
+memory = 320               # megabytes of image data kept per screen
+
+# Override single colors on top of the theme.
+[colors]
+# background = "#101010"
+# foreground = "#e0e0e0"
+# cursor = "#ff8800"
+# selection = "#334455"
+# accent = "#ff8800"       # active tab and messages
+# red = "#ff5555"          # also black green yellow blue magenta cyan white,
+# bright_red = "#ff7777"   # and bright_ versions
+
+# Extra environment variables for the shell.
+[env]
+# EDITOR = "nano"
+
+# "modifier+key" = "action". Modifiers: ctrl, shift, alt, super.
+# These add to the defaults (listed in the README). Use "none" to unbind one.
+# Actions: copy paste paste_selection new_tab close_tab next_tab prev_tab tab:N
+#   move_tab_left move_tab_right new_window zoom_in zoom_out zoom_reset
+#   scroll_up scroll_down page_up page_down scroll_top scroll_bottom clear
+#   search fullscreen next_theme edit_config reload_config none
+#   send:TEXT  types TEXT into the terminal   run:COMMAND  runs it in the background
+[keys]
+# "ctrl+shift+g" = "send:git status\n"
+# "ctrl+shift+b" = "run:firefox"
+# "shift+enter" = "send:\u001b\r"

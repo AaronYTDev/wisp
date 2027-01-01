@@ -1,0 +1,80 @@
+# wisp
+
+A lightweight, fast, easily customizable terminal for Linux.
+
+    ./install.sh        # installs to ~/.local/bin and adds a menu entry
+
+To uninstall, delete `~/.local/bin/wisp`, `~/.local/share/applications/wisp.desktop` and `~/.config/wisp`.
+
+## Customizing
+
+Press **Ctrl+,** or run `wisp config`. Every change is saved and applied at once; `u` undoes it.
+The theme list previews each theme as you move through it.
+
+The editor changes `~/.config/wisp/config.toml` and keeps your comments. You can also edit that file
+yourself (`e` in the editor opens it): changes apply when you save, and every setting is explained
+there. Mistakes show a message and never stop wisp from starting.
+
+Try a setting without editing anything: `wisp -o theme=nord -o font.size=14 -o window.opacity=0.85`
+
+**Your own theme:** copy a file from `themes/` to `~/.config/wisp/themes/NAME.toml`, edit it, and set `theme = "NAME"`.
+
+**Your own keys:**
+
+```toml
+[keys]
+"ctrl+shift+g" = "send:git status\n"   # type something
+"ctrl+shift+b" = "run:firefox"         # start something
+"f11" = "none"                         # unbind
+```
+
+## Images
+
+    wisp img photo.jpg animation.gif     # also: -c COLUMNS  -r ROWS  -f contain|cover|stretch
+
+Shows PNG, JPEG, GIF and WebP, also over ssh. Programs that draw images with Kitty's graphics
+protocol work too. Wisp adds a few things to that protocol: see [PROTOCOL.md](PROTOCOL.md).
+
+## Tabs
+
+Click `x` to close a tab and `+` to open one. Drag tabs to reorder them, middle-click to close, scroll
+over the bar to switch. A `!` marks a tab whose bell rang. Closing a tab where a program is still
+running has to be repeated (`confirm_close` in the config turns that off).
+
+## Default keys
+
+| Keys | Action |
+|---|---|
+| Ctrl+Shift+C / V, Shift+Insert | copy / paste, paste selection |
+| Ctrl+Shift+T / W / N | new tab / close tab / new window |
+| Ctrl+Tab, Ctrl+Shift+Tab, Alt+1..9 | switch tabs |
+| Ctrl+Shift+PageUp / PageDown | move tab |
+| Ctrl+Plus / Minus / 0 | zoom |
+| Ctrl+Shift+F | search the scrollback |
+| Shift+PageUp / PageDown / Home / End | scroll |
+| Ctrl+Shift+K | clear the screen and scrollback |
+| Ctrl+Shift+Y | preview the next theme |
+| Ctrl+, / Ctrl+Shift+R | settings / reload the config |
+| F11 | fullscreen |
+
+Mouse: double-click selects a word, triple-click a line, Alt+drag a block. Middle-click pastes the
+selection. Ctrl+click opens a link. Hold Shift to select inside programs that use the mouse.
+
+## How it works
+
+| File | Job |
+|---|---|
+| `src/app.rs` | window, tabs, events |
+| `src/pty.rs` | reads program output, separates image commands, moves images with the text |
+| `src/gfx.rs`, `src/decode.rs` | the graphics protocol; decoding and scaling on other threads |
+| `src/render.rs` | draws only the rows that changed, on the CPU |
+| `src/font.rs`, `src/boxdraw.rs` | glyphs, font fallback, emoji, gapless borders |
+| `src/input.rs` | keys, mouse, paste, link detection |
+| `src/config.rs` | settings, themes, key bindings |
+| `src/tui.rs`, `src/img.rs` | `wisp config` and `wisp img` |
+
+Tests: `cargo test`. `FUZZ=4000 cargo test hostile` sends more random image commands than usual.
+
+Escape sequences and scrollback are handled by the `alacritty_terminal` library.
+Kitty's keyboard protocol is supported. Not supported: ligatures, split panes, Sixel images. X11 by default (works on Wayland through
+XWayland); `./install.sh --features wayland` builds native Wayland support.

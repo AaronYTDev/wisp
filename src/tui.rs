@@ -1,0 +1,1024 @@
+//! `wisp config`: a settings editor that runs in the terminal. It edits the config file in place,
+//! keeping comments, and every change is saved at once, so wisp shows it right away.
+use crate::config::{self, ACTIONS, Config, DEFAULT_CONFIG, DEFAULT_KEYS, NAMES, parse_action, parse_color, parse_key};
+use crate::tty::Tty;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+// ---- What can be set --------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Bool,
+    Int { lo: i64, hi: i64, step: i64 },
+    Float { lo: f64, hi: f64, step: f64 },
+    Choice(&'static [&'static str]),
+    Theme,
+    Font,
+    Shell,
+    Color,
+}
+
+#[derive(Clone, Copy)]
+struct Setting { section: &'static str, key: &'static str, label: &'static str, kind: Kind, help: &'static str }
+
+const fn set(section: &'static str, key: &'static str, label: &'static str, kind: Kind, help: &'static str) -> Setting {
+    Setting { section, key, label, kind, help }
+}
+const fn int(lo: i64, hi: i64, step: i64) -> Kind { Kind::Int { lo, hi, step } }
+const fn float(lo: f64, hi: f64, step: f64) -> Kind { Kind::Float { lo, hi, step } }
+
+const APPEARANCE: &[Setting] = &[
+    set("", "theme", "Theme", Kind::Theme, "Color scheme. Add your own as NAME.toml in the themes folder beside the config file."),
+    set("font", "family", "Font", Kind::Font, "Any installed font. \"monospace\" is your system's default."),
+    set("font", "size", "Font size", float(4.0, 128.0, 0.5), "In points."),
+    set("font", "line_height", "Line height", float(0.5, 3.0, 0.05), "1.2 adds 20% more space between lines."),
+    set("font", "bold_is_bright", "Bold is bright", Kind::Bool, "Bold text also uses the bright colors."),
+    set("window", "opacity", "Opacity", float(0.0, 1.0, 0.05), "Below 1.0 the background becomes see-through. Text stays solid."),
+    set("window", "padding", "Padding", int(0, 200, 1), "Pixels between the text and the window's edge."),
+    set("cursor", "style", "Cursor", Kind::Choice(&["block", "beam", "underline"]), "Shape of the cursor. Programs may change it."),
+    set("cursor", "blink", "Cursor blinks", Kind::Bool, "Programs may change this too."),
+];
+const WINDOW: &[Setting] = &[
+    set("window", "tab_bar", "Tab bar", Kind::Choice(&["auto", "always", "never"]), "\"auto\" shows it once there are two tabs."),
+    set("window", "tab_buttons", "Tab buttons", Kind::Bool, "An x on every tab closes it, and + opens a new one."),
+    set("window", "decorations", "Title bar", Kind::Bool, "The frame your desktop draws around the window."),
+    set("window", "columns", "Columns", int(10, 1000, 1), "Width of new windows, in characters."),
+    set("window", "rows", "Rows", int(3, 500, 1), "Height of new windows, in lines."),
+    set("window", "max_fps", "Frame limit", int(10, 1000, 10), "Most redraws per second. Nothing is drawn while nothing changes."),
+];
+const BEHAVIOR: &[Setting] = &[
+    set("", "shell", "Shell", Kind::Shell, "Program for new tabs. Empty means your login shell."),
+    set("scroll", "history", "Scrollback", int(0, 1_000_000, 1000), "Lines kept per tab."),
+    set("scroll", "wheel_lines", "Wheel speed", float(0.1, 100.0, 1.0), "Lines per wheel notch."),
+    set("behavior", "copy_on_select", "Copy on select", Kind::Bool, "Selecting also copies to the main clipboard."),
+    set("behavior", "bell", "Bell", Kind::Choice(&["urgent", "none"]), "\"urgent\" flags the window or tab that rang."),
+    set("behavior", "confirm_close", "Confirm closing", Kind::Bool, "Ask before closing a tab where a program is running."),
+    set("images", "enabled", "Images", Kind::Bool, "Let programs show pictures. Try it with: wisp img FILE"),
+    set("images", "memory", "Image memory", int(16, 8192, 16), "Megabytes of image data kept per screen."),
+];
+const COLORS: &[(&str, &str)] = &[("foreground", "Text"), ("background", "Background"), ("cursor", "Cursor"), ("selection", "Selection"), ("accent", "Active tab, messages")];
+const PAGES: [&str; 6] = ["Appearance", "Window", "Behavior", "Colors", "Keys", "Environment"];
+
+/// One line of the current page.
+enum Row { Setting(Setting), Color(String, String), Key(String, String, bool), Env(String, String), Add(&'static str) }
+
+// ---- The config file --------------------------------------------------------------------------
+
+struct Doc { path: PathBuf, text: String, doc: DocumentMut, error: Option<String>, undo: Vec<String> }
+
+impl Doc {
+    fn open(path: &Path) -> std::io::Result<Doc> {
+        if !path.exists() {
+            if let Some(dir) = path.parent() { std::fs::create_dir_all(dir.join("themes"))?; }
+            std::fs::write(path, DEFAULT_CONFIG)?;
+        }
+        let mut d = Doc { path: path.into(), text: String::new(), doc: DocumentMut::new(), error: None, undo: vec![] };
+        d.set_text(std::fs::read_to_string(path)?);
+        Ok(d)
+    }
+
+    fn set_text(&mut self, text: String) {
+        match text.parse::<DocumentMut>() {
+            Ok(d) => { self.doc = d; self.error = None; }
+            Err(e) => {
+                let line = e.span().map_or(1, |s| text[..s.start.min(text.len())].matches('\n').count() + 1);
+                self.error = Some(format!("Line {line}: {}", e.message().lines().next().unwrap_or("not valid TOML")));
+            }
+        }
+        self.text = text;
+    }
+
+    /// Picks up changes made by other programs. Returns whether there were any.
+    fn refresh(&mut self) -> bool {
+        match std::fs::read_to_string(&self.path) {
+            Ok(t) if t != self.text => { self.set_text(t); self.undo.clear(); true }
+            _ => false,
+        }
+    }
+
+    /// Replaces the file in one step, so that nobody ever sees half of it.
+    fn write(&mut self, text: String) -> Result<(), String> {
+        let real = self.path.canonicalize().unwrap_or_else(|_| self.path.clone());
+        let temp = real.with_file_name(format!(".wisp-config-{}", std::process::id()));
+        let swap = || -> std::io::Result<()> {
+            std::fs::write(&temp, &text)?;
+            if let Ok(m) = std::fs::metadata(&real) { std::fs::set_permissions(&temp, m.permissions())?; }
+            std::fs::rename(&temp, &real)
+        };
+        if swap().is_err() {
+            let _ = std::fs::remove_file(&temp);
+            std::fs::write(&real, &text).map_err(|e| format!("Cannot save: {e}"))?;
+        }
+        self.set_text(text);
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        let text = self.doc.to_string();
+        if text == self.text { return Ok(()); }
+        let old = self.text.clone();
+        self.write(text)?;
+        self.undo.push(old);
+        Ok(())
+    }
+
+    fn table(&self, section: &str) -> Option<&dyn TableLike> {
+        if section.is_empty() { Some(self.doc.as_table()) } else { self.doc.get(section)?.as_table_like() }
+    }
+    fn get(&self, section: &str, key: &str) -> Option<&Value> { self.table(section)?.get(key)?.as_value() }
+
+    /// Sets or, with `None`, removes a value.
+    fn put(&mut self, section: &str, key: &str, value: Option<Value>) -> Result<(), String> {
+        self.refresh();
+        if let Some(e) = &self.error { return Err(e.clone()); }
+        let Some(value) = value else { self.remove(section, key); return self.save() };
+        let table: &mut dyn TableLike = if section.is_empty() { self.doc.as_table_mut() } else {
+            self.doc.entry(section).or_insert_with(|| Item::Table(Table::new())).as_table_like_mut()
+                .ok_or_else(|| format!("\"{section}\" is not a section in your config file"))?
+        };
+        match table.get_mut(key).and_then(Item::as_value_mut) {
+            Some(old) => {
+                let decor = old.decor().clone();
+                *old = value;
+                *old.decor_mut() = decor;
+            }
+            None => { table.insert(key, Item::Value(value)); }
+        }
+        self.save()
+    }
+
+    fn remove(&mut self, section: &str, key: &str) {
+        let Some(table) = (if section.is_empty() { Some(self.doc.as_table_mut() as &mut dyn TableLike) } else { self.doc.get_mut(section).and_then(Item::as_table_like_mut) }) else { return };
+        let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+        let above = table.key(key).and_then(|k| k.leaf_decor().prefix()).and_then(|p| p.as_str()).unwrap_or("").to_string();
+        table.remove(key);
+        if !above.contains('#') { return; }
+        // Comments above the line belong to the file, not to the value: hand them to what follows.
+        let next = keys.iter().skip_while(|k| *k != key).nth(1).filter(|k| table.get(k).is_some_and(|i| i.is_value())).cloned();
+        if let Some(n) = next && let Some(mut k) = table.key_mut(&n) {
+            let own = k.leaf_decor().prefix().and_then(|p| p.as_str()).unwrap_or("").to_string();
+            k.leaf_decor_mut().set_prefix(above + &own);
+            return;
+        }
+        let at = if section.is_empty() { None } else { self.doc.get(section).and_then(Item::as_table).and_then(Table::position) };
+        let after = self.doc.iter().filter_map(|(k, i)| Some((i.as_table()?.position()?, k.to_string()))).filter(|(p, _)| at.is_none_or(|a| *p > a)).min();
+        if let Some((_, k)) = after && let Some(t) = self.doc.get_mut(&k).and_then(Item::as_table_mut) {
+            let own = t.decor().prefix().and_then(|p| p.as_str()).unwrap_or("").to_string();
+            t.decor_mut().set_prefix(above + &own);
+        } else {
+            let own = self.doc.trailing().as_str().unwrap_or("").to_string();
+            self.doc.set_trailing(above + &own);
+        }
+    }
+}
+
+/// The value as shown to people: strings without quotes, lists as a command line.
+fn plain(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.value().clone(),
+        Value::Array(a) => a.iter().map(|v| quote(&plain(v))).collect::<Vec<_>>().join(" "),
+        v => v.clone().decorated("", "").to_string(),
+    }
+}
+
+fn quote(s: &str) -> String {
+    if !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || "'\"\\".contains(c)) { s.into() } else { format!("'{}'", s.replace('\'', "'\\''")) }
+}
+
+/// Splits a command line at spaces, except inside quotes.
+fn words(s: &str) -> Result<Vec<String>, String> {
+    let (mut out, mut word, mut open) = (vec![], None::<String>, None);
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match (open, c) {
+            (Some(q), c) if c == q => open = None,
+            (None, '\'' | '"') => { open = Some(c); word.get_or_insert_default(); }
+            (None | Some('"'), '\\') => word.get_or_insert_default().extend(chars.next()),
+            (None, c) if c.is_whitespace() => out.extend(word.take()),
+            (_, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    if open.is_some() { return Err("A quote is not closed".into()); }
+    out.extend(word);
+    Ok(out)
+}
+
+/// Turns typed text into a value. `Ok(None)` means "back to the default".
+fn parse_value(kind: Kind, text: &str) -> Result<Option<Value>, String> {
+    let t = text.trim();
+    if t.is_empty() { return Ok(None); }
+    Ok(Some(match kind {
+        Kind::Int { lo, hi, .. } => t.parse::<i64>().ok().filter(|n| (lo..=hi).contains(n)).ok_or(format!("Enter a whole number from {lo} to {hi}"))?.into(),
+        Kind::Float { lo, hi, .. } => t.replace(',', ".").parse::<f64>().ok().filter(|n| (lo..=hi).contains(n)).ok_or(format!("Enter a number from {lo} to {hi}"))?.into(),
+        Kind::Color => {
+            let c = if t.starts_with('#') { t.to_string() } else { format!("#{t}") };
+            parse_color(&c).ok_or("Enter a color like #ff8800")?;
+            c.into()
+        }
+        Kind::Shell => Value::Array(words(t)?.into_iter().collect::<Array>()),
+        _ => t.into(),
+    }))
+}
+
+// ---- Input ------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum In { Char(char), Ctrl(char), Enter, Esc, Tab, BackTab, Up, Down, Left, Right, Home, End, PageUp, PageDown, Backspace, Delete, Click(usize, usize), Wheel(bool) }
+
+/// Takes complete keys off the front of `buf`. With `flush`, a lone ESC counts as the Escape key.
+fn keys(buf: &mut Vec<u8>, flush: bool) -> Vec<In> {
+    let (mut out, mut at) = (vec![], 0);
+    while at < buf.len() {
+        let b = &buf[at..];
+        let (key, n) = match b[0] {
+            0x1b if b.len() == 1 => if flush { (Some(In::Esc), 1) } else { break },
+            0x1b if b[1] == b'[' || b[1] == b'O' => {
+                let Some(len) = b[2..].iter().position(|c| (0x40..=0x7e).contains(c)).map(|i| i + 3) else { if flush { at = buf.len(); } break };
+                let args = String::from_utf8_lossy(&b[2..len - 1]).to_string();
+                let key = match (b[len - 1], args.split(';').next().unwrap_or("")) {
+                    (b'A', _) => Some(In::Up), (b'B', _) => Some(In::Down), (b'C', _) => Some(In::Right), (b'D', _) => Some(In::Left),
+                    (b'H', _) | (b'~', "1" | "7") => Some(In::Home), (b'F', _) | (b'~', "4" | "8") => Some(In::End),
+                    (b'~', "5") => Some(In::PageUp), (b'~', "6") => Some(In::PageDown), (b'~', "3") => Some(In::Delete), (b'Z', _) => Some(In::BackTab),
+                    (b'M', a) if a.starts_with('<') => {
+                        let v: Vec<usize> = args[1..].split(';').filter_map(|n| n.parse().ok()).collect();
+                        match v[..] { [0, x, y] => Some(In::Click(x.max(1) - 1, y.max(1) - 1)), [64, ..] => Some(In::Wheel(true)), [65, ..] => Some(In::Wheel(false)), _ => None }
+                    }
+                    _ => None,
+                };
+                (key, len)
+            }
+            0x1b => (None, 2),
+            b'\r' | b'\n' => (Some(In::Enter), 1),
+            b'\t' => (Some(In::Tab), 1),
+            8 | 127 => (Some(In::Backspace), 1),
+            c @ 1..=26 => (Some(In::Ctrl((c + 96) as char)), 1),
+            0..=31 => (None, 1),
+            c => {
+                let n = match c { 0xf0.. => 4, 0xe0.. => 3, 0xc0.. => 2, _ => 1 };
+                if b.len() < n { if flush { at = buf.len(); } break }
+                (std::str::from_utf8(&b[..n]).ok().and_then(|s| s.chars().next()).map(In::Char), n)
+            }
+        };
+        out.extend(key);
+        at += n;
+    }
+    buf.drain(..at.min(buf.len()));
+    out
+}
+
+// ---- Screen -----------------------------------------------------------------------------------
+
+/// What happens with the text or entry picked in a popup.
+#[derive(Clone)]
+enum Goal { Set(Setting), KeyName, KeyAction(String), EnvName, EnvValue(String) }
+
+enum Popup {
+    Text { title: String, text: Vec<char>, at: usize, goal: Goal, error: Option<String> },
+    List { title: String, all: Vec<String>, filter: String, at: usize, top: usize, goal: Goal },
+}
+
+struct Editor {
+    doc: Doc,
+    cfg: Config,
+    defaults: DocumentMut,
+    page: usize,
+    at: usize,
+    top: usize,
+    popup: Option<Popup>,
+    note: Option<(String, bool)>,
+    /// A theme is being shown before it is chosen.
+    previewing: bool,
+    reset_colors_at: Option<Instant>,
+    size: (usize, usize),
+    /// What a click on each screen row means.
+    zones: Vec<(usize, Zone)>,
+}
+#[derive(Clone, Copy)]
+enum Zone { Page(usize), Item(usize) }
+
+const SIDE: usize = 16;
+const HEAD: usize = 2;
+const FOOT: usize = 4;
+
+fn fit(s: &str, width: usize) -> String {
+    let (mut out, mut w) = (String::new(), 0);
+    let long = s.width() > width;
+    for c in s.chars().filter(|c| !c.is_control()) {
+        let n = c.width().unwrap_or(0);
+        if w + n + long as usize > width { break; }
+        out.push(c);
+        w += n;
+    }
+    if long && width > 0 { out.push('…'); w += 1; }
+    out + &" ".repeat(width.saturating_sub(w))
+}
+
+fn swatch(c: u32) -> String { format!("\x1b[48;2;{};{};{}m", c >> 16 & 255, c >> 8 & 255, c & 255) }
+
+impl Editor {
+    fn new(doc: Doc, size: (usize, usize)) -> Editor {
+        let cfg = Self::effective(&doc.path);
+        let defaults = DEFAULT_CONFIG.parse().unwrap_or_default();
+        Editor { doc, cfg, defaults, page: 0, at: 0, top: 0, popup: None, note: None, previewing: false, reset_colors_at: None, size, zones: vec![] }
+    }
+
+    fn effective(path: &Path) -> Config { match Config::load(path, &[]) { Ok((c, _)) => c, Err((_, c)) => c } }
+
+    fn rows(&self) -> Vec<Row> {
+        match self.page {
+            0 => APPEARANCE.iter().copied().map(Row::Setting).collect(),
+            1 => WINDOW.iter().copied().map(Row::Setting).collect(),
+            2 => BEHAVIOR.iter().copied().map(Row::Setting).collect(),
+            3 => COLORS.iter().map(|(k, l)| Row::Color(k.to_string(), l.to_string()))
+                .chain(NAMES.iter().map(|n| Row::Color(n.to_string(), n[..1].to_uppercase() + &n[1..])))
+                .chain(NAMES.iter().map(|n| Row::Color(format!("bright_{n}"), format!("Bright {n}")))).collect(),
+            4 => {
+                let mut own: Vec<(String, String)> = self.doc.table("keys").into_iter().flat_map(|t| t.iter())
+                    .filter_map(|(k, v)| Some((k.to_string(), v.as_value().map(plain)?))).collect();
+                let builtin: Vec<Row> = DEFAULT_KEYS.iter().map(|(k, a)| match own.iter().position(|o| parse_key(&o.0) == parse_key(k)) {
+                    Some(i) => { let o = own.remove(i); Row::Key(o.0, o.1, true) }
+                    None => Row::Key(k.to_string(), a.to_string(), false),
+                }).collect();
+                [Row::Add("Add a key...")].into_iter().chain(own.into_iter().map(|(k, a)| Row::Key(k, a, true))).chain(builtin).collect()
+            }
+            _ => [Row::Add("Add a variable...")].into_iter().chain(self.doc.table("env").into_iter().flat_map(|t| t.iter())
+                .filter_map(|(k, v)| Some(Row::Env(k.to_string(), v.as_value().map(plain)?)))).collect(),
+        }
+    }
+
+    fn color(&self, key: &str) -> u32 {
+        let t = &self.cfg.theme;
+        let ansi = |k: &str| NAMES.iter().position(|n| *n == k).unwrap_or(0);
+        match key {
+            "foreground" => t.fg, "background" => t.bg, "cursor" => t.cursor, "selection" => t.selection, "accent" => t.accent,
+            k => k.strip_prefix("bright_").map_or_else(|| t.ansi[ansi(k)], |k| t.ansi[ansi(k) + 8]),
+        }
+    }
+
+    fn default_of(&self, s: &Setting) -> Option<Value> {
+        let t = if s.section.is_empty() { Some(self.defaults.as_table() as &dyn TableLike) } else { self.defaults.get(s.section)?.as_table_like() };
+        t?.get(s.key)?.as_value().map(|v| v.clone().decorated(" ", ""))
+    }
+    fn value_of(&self, s: &Setting) -> Option<Value> { self.doc.get(s.section, s.key).cloned().or_else(|| self.default_of(s)) }
+
+    /// Label, value, and whether the user changed it.
+    fn describe(&self, r: &Row) -> (String, String, bool) {
+        match r {
+            Row::Setting(s) => {
+                let (now, default) = (self.value_of(s).map(|v| plain(&v)), self.default_of(s).map(|v| plain(&v)));
+                let same = now == default || (now.as_ref().and_then(|n| n.parse::<f64>().ok()).is_some_and(|n| default.as_ref().and_then(|d| d.parse().ok()) == Some(n)));
+                (s.label.into(), now.unwrap_or("your login shell".into()), !same)
+            }
+            Row::Color(k, l) => (l.clone(), format!("#{:06x}", self.color(k)), self.doc.get("colors", k).is_some()),
+            Row::Key(k, a, own) => (k.clone(), a.escape_debug().to_string(), *own),
+            Row::Env(k, v) => (k.clone(), v.clone(), false),
+            Row::Add(l) => (l.to_string(), String::new(), false),
+        }
+    }
+
+    fn help(&self, r: &Row) -> (String, &'static str) {
+        match r {
+            Row::Setting(s) => (s.help.into(), match s.kind {
+                Kind::Bool => "Enter: switch", Kind::Int { .. } | Kind::Float { .. } => "Left/Right: change   Enter: type a number",
+                Kind::Choice(_) => "Left/Right: change   Enter: choose", Kind::Theme => "Left/Right: next theme   Enter: choose", _ => "Enter: change",
+            }),
+            Row::Color(..) => ("Overrides this one color of the theme.".into(), "Enter: type a color"),
+            Row::Key(_, a, own) => (match (a.as_str(), own) {
+                ("none", _) => "Turned off, so programs receive this key.".into(),
+                (_, true) => "Set by you.".into(), _ => "Built in.".into(),
+            }, "Enter: change action   d: turn off   a: add"),
+            Row::Env(..) => ("Given to programs in new tabs.".into(), "Enter: change   d: delete   a: add"),
+            Row::Add(_) => (if self.page == 4 { "Runs an action, types text or starts a program." } else { "Given to programs in new tabs." }.into(), "Enter: add"),
+        }
+    }
+
+    fn say(&mut self, r: Result<(), String>, ok: &str) {
+        self.note = Some(match r { Ok(()) => (ok.into(), false), Err(e) => (e, true) });
+        self.cfg = Self::effective(&self.doc.path);
+    }
+
+    fn clamp(&mut self) {
+        self.at = self.at.min(self.rows().len().saturating_sub(1));
+        let room = self.size.1.saturating_sub(HEAD + FOOT).max(1);
+        self.top = self.top.min(self.at).max((self.at + 1).saturating_sub(room));
+    }
+
+    fn go(&mut self, page: usize) { self.page = page % PAGES.len(); (self.at, self.top, self.note) = (0, 0, None); }
+
+    // ---- Changing things ------------------------------------------------------------------------
+
+    fn apply(&mut self, s: &Setting, v: Option<Value>) {
+        // Resetting writes the default, so that the line and the comments around it stay.
+        let v = v.or_else(|| self.doc.get(s.section, s.key).and(self.default_of(s)));
+        let r = self.doc.put(s.section, s.key, v);
+        let note = match s.key { "shell" => "Saved. Used for new tabs.", "columns" | "rows" => "Saved. Used for new windows.", _ => "Saved." };
+        self.say(r, note);
+    }
+
+    fn step(&mut self, s: &Setting, up: bool) {
+        let now = self.value_of(s);
+        let number = |v: &Value| v.as_float().or(v.as_integer().map(|i| i as f64));
+        let next: Value = match s.kind {
+            Kind::Bool => (!now.and_then(|v| v.as_bool()).unwrap_or(false)).into(),
+            Kind::Int { lo, hi, step } => {
+                let n = now.and_then(|v| v.as_integer()).unwrap_or(lo);
+                (if up { n / step * step + step } else { (n - 1).div_euclid(step) * step }).clamp(lo, hi).into()
+            }
+            Kind::Float { lo, hi, step } => {
+                let n = now.as_ref().and_then(number).unwrap_or(lo) / step;
+                let n = if up { (n + 1e-6).floor() + 1.0 } else { (n - 1e-6).ceil() - 1.0 } * step;
+                ((n * 1000.0).round() / 1000.0).clamp(lo, hi).into()
+            }
+            Kind::Choice(_) | Kind::Theme => {
+                let all = self.choices(s.kind);
+                let i = all.iter().position(|c| now.as_ref().is_some_and(|v| plain(v) == *c)).unwrap_or(0);
+                all[(i + if up { 1 } else { all.len() - 1 }) % all.len()].as_str().into()
+            }
+            _ => return,
+        };
+        self.apply(s, Some(next));
+    }
+
+    fn choices(&self, kind: Kind) -> Vec<String> {
+        match kind {
+            Kind::Choice(c) => c.iter().map(|s| s.to_string()).collect(),
+            Kind::Theme => config::theme_names(&self.doc.path),
+            Kind::Font => {
+                let out = std::process::Command::new("fc-list").args([":spacing=mono", "family"]).output().map(|o| o.stdout).unwrap_or_default();
+                let mut v: Vec<String> = String::from_utf8_lossy(&out).lines().filter_map(|l| l.split(',').next()).map(|l| l.trim().replace('\\', ""))
+                    .filter(|l| !l.is_empty()).collect();
+                v.sort();
+                v.dedup();
+                v.insert(0, "monospace".into());
+                v
+            }
+            _ => vec![],
+        }
+    }
+
+    fn list(&mut self, title: &str, all: Vec<String>, now: &str, goal: Goal) {
+        let at = all.iter().position(|a| a == now).unwrap_or(0);
+        self.popup = Some(Popup::List { title: title.into(), all, filter: String::new(), at, top: 0, goal });
+    }
+    fn text(&mut self, title: &str, now: &str, goal: Goal) {
+        let text: Vec<char> = now.chars().collect();
+        self.popup = Some(Popup::Text { title: title.into(), at: text.len(), text, goal, error: None });
+    }
+
+    fn activate(&mut self) {
+        self.note = None;
+        let rows = self.rows();
+        let Some(row) = rows.get(self.at) else { return };
+        match row {
+            Row::Setting(s) => {
+                let now = self.value_of(s).map(|v| plain(&v)).unwrap_or_default();
+                match s.kind {
+                    Kind::Bool => self.step(s, true),
+                    Kind::Choice(_) | Kind::Theme | Kind::Font => { let all = self.choices(s.kind); self.list(s.label, all, &now, Goal::Set(*s)); }
+                    _ => self.text(s.label, &now, Goal::Set(*s)),
+                }
+            }
+            Row::Color(k, l) => {
+                // Settings need names that live as long as the program; look ours up.
+                let name = COLORS.iter().map(|c| c.0).chain(COLOR_KEYS.iter().copied()).find(|n| n == k).unwrap_or("accent");
+                self.text(l, &format!("#{:06x}", self.color(k)), Goal::Set(set("colors", name, "", Kind::Color, "")));
+            }
+            Row::Key(k, a, _) => self.pick_action(k.clone(), a),
+            Row::Env(k, v) => self.text(k, v, Goal::EnvValue(k.clone())),
+            Row::Add(_) => self.add(),
+        }
+    }
+
+    fn add(&mut self) {
+        match self.page {
+            4 => self.text("Key, like ctrl+shift+g or alt+f5", "", Goal::KeyName),
+            5 => self.text("Name of the variable", "", Goal::EnvName),
+            _ => {}
+        }
+    }
+
+    fn pick_action(&mut self, key: String, now: &str) {
+        let mut all: Vec<String> = ["send:TEXT", "run:COMMAND", "tab:NUMBER"].iter().map(|s| s.to_string()).collect();
+        all.extend(ACTIONS.iter().map(|s| s.to_string()));
+        let own = !now.is_empty() && !all.iter().any(|a| a == now);
+        if own { all.insert(0, now.into()); }
+        self.list(&format!("Action for {key}"), all, now, Goal::KeyAction(key));
+    }
+
+    fn delete(&mut self) {
+        let rows = self.rows();
+        let (r, note) = match rows.get(self.at) {
+            // Deleting a built-in key means turning it off.
+            Some(Row::Key(k, _, own)) => {
+                let builtin = DEFAULT_KEYS.iter().any(|d| parse_key(d.0) == parse_key(k));
+                (self.doc.put("keys", k, if builtin || !own { Some("none".into()) } else { None }), if builtin { "Turned off. r brings it back." } else { "Deleted. u undoes it." })
+            }
+            Some(Row::Env(k, _)) => (self.doc.put("env", k, None), "Deleted. u undoes it."),
+            _ => return,
+        };
+        self.say(r, note);
+    }
+
+    fn reset(&mut self) {
+        let rows = self.rows();
+        let r = match rows.get(self.at) {
+            Some(Row::Setting(s)) => match self.default_of(s) { Some(_) => return self.apply(s, None), None => self.doc.put(s.section, s.key, None) },
+            Some(Row::Color(k, _)) => self.doc.put("colors", k, None),
+            Some(Row::Key(k, _, true)) => self.doc.put("keys", k, None),
+            _ => return,
+        };
+        self.say(r, "Back to the default.");
+    }
+
+    fn undo(&mut self) {
+        match self.doc.undo.pop() {
+            Some(t) => { let r = self.doc.write(t); self.say(r, "Undone."); }
+            None => self.note = Some(("Nothing to undo.".into(), false)),
+        }
+    }
+
+    /// Finishes a popup. Text that makes no sense keeps it open, with an explanation.
+    fn accept(&mut self, goal: Goal, value: String) -> Result<(), String> {
+        match goal {
+            Goal::Set(s) if s.kind == Kind::Color => {
+                let v = parse_value(s.kind, &value)?;
+                let r = self.doc.put(s.section, s.key, v);
+                self.say(r, "Saved.");
+            }
+            Goal::Set(s) => {
+                let v = parse_value(s.kind, &value)?;
+                if v.is_none() && self.default_of(&s).is_none() { let r = self.doc.put(s.section, s.key, None); self.say(r, "Saved."); }
+                else { self.apply(&s, v); }
+            }
+            Goal::KeyName => {
+                let k = value.trim().to_lowercase();
+                parse_key(&k).ok_or("Write it like ctrl+shift+g, alt+f5 or super+enter")?;
+                // Changing a key that exists must not add a second line for it.
+                let known = self.rows().into_iter().find_map(|r| match r { Row::Key(n, a, _) if parse_key(&n) == parse_key(&k) => Some((n, a)), _ => None });
+                let (k, now) = known.unwrap_or((k, String::new()));
+                self.pick_action(k, &now);
+            }
+            Goal::KeyAction(k) => {
+                let hint = match value.as_str() { "send:TEXT" => Some("send:"), "run:COMMAND" => Some("run:"), "tab:NUMBER" => Some("tab:"), _ => None };
+                if let Some(h) = hint {
+                    self.text(&format!("Action for {k}{}", if h == "send:" { "   (\\n is Enter, \\e is Escape)" } else { "" }), h, Goal::KeyAction(k));
+                    return Ok(());
+                }
+                if ["send:", "run:"].contains(&value.trim()) { return Err("Write something after the colon".into()); }
+                let action = if value.starts_with("send:") { unescape(&value) } else { value.trim().into() };
+                parse_action(&action).ok_or("There is no such action")?;
+                let r = self.doc.put("keys", &k, Some(action.into()));
+                self.say(r, "Saved.");
+            }
+            Goal::EnvName => {
+                let k = value.trim().to_string();
+                if k.is_empty() || k.contains(|c: char| c == '=' || c.is_whitespace() || c.is_control()) { return Err("A name cannot be empty or contain spaces or =".into()); }
+                let now = self.doc.get("env", &k).map(plain).unwrap_or_default();
+                self.text(&k.clone(), &now, Goal::EnvValue(k));
+            }
+            Goal::EnvValue(k) => { let r = self.doc.put("env", &k, Some(value.into())); self.say(r, "Saved. Used for new tabs."); }
+        }
+        Ok(())
+    }
+
+    fn popup_key(&mut self, k: In) {
+        let room = self.list_room();
+        let rows = self.filtered();
+        let Some(p) = &mut self.popup else { return };
+        let mut chosen = None;
+        match p {
+            Popup::Text { text, at, error, .. } => {
+                if k != In::Enter { *error = None; }
+                match k {
+                    In::Esc | In::Ctrl('c') => { self.popup = None; return; }
+                    In::Char(c) => { text.insert(*at, c); *at += 1; }
+                    In::Backspace if *at > 0 => { *at -= 1; text.remove(*at); }
+                    In::Delete if *at < text.len() => { text.remove(*at); }
+                    In::Left => *at = at.saturating_sub(1),
+                    In::Right => *at = (*at + 1).min(text.len()),
+                    In::Home | In::Ctrl('a') => *at = 0,
+                    In::End | In::Ctrl('e') => *at = text.len(),
+                    In::Ctrl('u') => { text.drain(..*at); *at = 0; }
+                    In::Enter => chosen = Some(text.iter().collect::<String>()),
+                    _ => {}
+                }
+            }
+            Popup::List { filter, at, top, .. } => {
+                let last = rows.len().saturating_sub(1);
+                match k {
+                    In::Esc | In::Ctrl('c') => { self.popup = None; return; }
+                    In::Up | In::Wheel(true) => *at = at.saturating_sub(1),
+                    In::Down | In::Wheel(false) => *at = (*at + 1).min(last),
+                    In::PageUp => *at = at.saturating_sub(room),
+                    In::PageDown => *at = (*at + room).min(last),
+                    In::Home => *at = 0,
+                    In::End => *at = last,
+                    In::Char(c) => { filter.push(c); (*at, *top) = (0, 0); }
+                    In::Backspace => { filter.pop(); (*at, *top) = (0, 0); }
+                    In::Enter => chosen = rows.get(*at).cloned(),
+                    In::Click(_, y) => if let Some((_, Zone::Item(i))) = self.zones.iter().find(|z| z.0 == y) { *at = *i; chosen = rows.get(*i).cloned(); },
+                    _ => {}
+                }
+                *top = (*top).min(*at).max((*at + 1).saturating_sub(room));
+            }
+        }
+        if let Some(v) = chosen {
+            let Some(p) = self.popup.take() else { return };
+            let goal = match &p { Popup::Text { goal, .. } | Popup::List { goal, .. } => goal.clone() };
+            if let Err(e) = self.accept(goal, v) {
+                self.popup = Some(p);
+                if let Some(Popup::Text { error, .. }) = &mut self.popup { *error = Some(e); }
+            }
+        }
+    }
+
+    /// Handles a key. Returns false to quit.
+    fn key(&mut self, k: In) -> bool {
+        if self.popup.is_some() { self.popup_key(k); return true; }
+        if self.doc.error.is_some() { return !matches!(k, In::Char('q') | In::Esc | In::Ctrl('c')); }
+        let n = self.rows().len();
+        match k {
+            In::Char('q') | In::Esc | In::Ctrl('c') => return false,
+            In::Tab => self.go(self.page + 1),
+            In::BackTab => self.go(self.page + PAGES.len() - 1),
+            In::Char(c @ '1'..='6') => self.go(c as usize - '1' as usize),
+            In::Up | In::Char('k') | In::Wheel(true) => { self.at = self.at.saturating_sub(1); self.note = None; }
+            In::Down | In::Char('j') | In::Wheel(false) => { self.at = (self.at + 1).min(n.saturating_sub(1)); self.note = None; }
+            In::PageUp => self.at = self.at.saturating_sub(10),
+            In::PageDown => self.at = (self.at + 10).min(n.saturating_sub(1)),
+            In::Home => self.at = 0,
+            In::End => self.at = n.saturating_sub(1),
+            In::Left | In::Right | In::Char('h' | 'l') => if let Some(Row::Setting(s)) = self.rows().get(self.at) { self.step(s, matches!(k, In::Right | In::Char('l'))); },
+            In::Enter | In::Char(' ') => self.activate(),
+            In::Char('a') => self.add(),
+            In::Char('d') | In::Delete => self.delete(),
+            In::Char('r') => self.reset(),
+            In::Char('u') | In::Ctrl('z') => self.undo(),
+            In::Click(x, y) => {
+                let side = self.side();
+                let hit = self.zones.iter().filter(|z| z.0 == y).map(|z| z.1).find(|z| matches!(z, Zone::Page(_)) == (x < side));
+                match hit {
+                    Some(Zone::Page(p)) => self.go(p),
+                    // The first click selects, the next one changes.
+                    Some(Zone::Item(i)) if i == self.at => self.activate(),
+                    Some(Zone::Item(i)) => { self.at = i; self.note = None; }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    // ---- Drawing --------------------------------------------------------------------------------
+
+    fn side(&self) -> usize { if self.size.0 >= 56 { SIDE } else { 0 } }
+    fn list_room(&self) -> usize { self.size.1.saturating_sub(HEAD + FOOT + 1).max(1) }
+
+    fn filtered(&self) -> Vec<String> {
+        let Some(Popup::List { all, filter, .. }) = &self.popup else { return vec![] };
+        let f = filter.to_lowercase();
+        all.iter().filter(|a| a.to_lowercase().contains(&f)).cloned().collect()
+    }
+
+    fn draw(&mut self) -> String {
+        self.clamp();
+        self.zones.clear();
+        let ((cols, height), side) = (self.size, self.side());
+        let width = cols.saturating_sub(side + 2);
+        let room = height.saturating_sub(HEAD + FOOT);
+        let mut lines: Vec<String> = vec![];
+        let mut cursor = None;
+        let (mut help, mut hint, mut footer) = (String::new(), String::new(), "Tab: next page   r: reset   u: undo   e: open file   q: quit");
+        if let Some(e) = &self.doc.error {
+            for l in ["The config file has a mistake, so it cannot be edited here.", e, "", "Press e to open the file and fix it, or q to quit."] { lines.push(fit(l, width)); }
+            footer = "e: open file   q: quit";
+        } else if let Some(p) = &self.popup {
+            match p {
+                Popup::Text { title, text, at, error, .. } => {
+                    lines.push(format!("\x1b[1m{}\x1b[m", fit(title, width)));
+                    lines.push(String::new());
+                    // Scroll sideways so that the cursor stays in view.
+                    let start = (*at + 1).saturating_sub(width.saturating_sub(4).max(1));
+                    let shown: String = text[start..].iter().collect();
+                    let before: String = text[start..*at].iter().collect();
+                    lines.push(format!("\x1b[34m>\x1b[m {}", fit(&shown, width.saturating_sub(2))));
+                    cursor = Some((side + 2 + 2 + before.width(), HEAD + 2));
+                    if let Goal::Set(Setting { kind: Kind::Color, .. }) = &p.goal() && let Ok(Some(v)) = parse_value(Kind::Color, &text.iter().collect::<String>()) {
+                        lines.push(String::new());
+                        lines.push(format!("  {}          \x1b[m", swatch(parse_color(&plain(&v)).unwrap_or(0))));
+                    }
+                    if let Some(e) = error { lines.push(String::new()); lines.push(format!("\x1b[31m{}\x1b[m", fit(e, width))); }
+                    footer = "Enter: save   Esc: cancel";
+                    hint = if matches!(p.goal(), Goal::Set(_)) { "Leave it empty to go back to the default.".into() } else { String::new() };
+                }
+                Popup::List { title, filter, at, top, goal, .. } => {
+                    let rows = self.filtered();
+                    lines.push(format!("\x1b[1m{}\x1b[m  \x1b[2m{}\x1b[m", title, fit(&if filter.is_empty() { "type to search".into() } else { format!("search: {filter}") }, width.saturating_sub(title.width() + 2))));
+                    let theme = matches!(goal, Goal::Set(Setting { kind: Kind::Theme, .. }));
+                    for (i, r) in rows.iter().enumerate().skip(*top).take(room.saturating_sub(1)) {
+                        self.zones.push((HEAD + lines.len(), Zone::Item(i)));
+                        let (on, off) = if i == *at { ("\x1b[7m", "\x1b[m") } else { ("", "") };
+                        if theme && width >= 50 {
+                            let t = config::load_theme(r, &self.doc.path, &mut vec![]);
+                            let bar: String = t.ansi[1..7].iter().chain(&t.ansi[9..15]).map(|c| swatch(*c) + "  ").collect();
+                            let ink = |c: u32| format!("\x1b[38;2;{};{};{}m", c >> 16, c >> 8 & 255, c & 255);
+                            lines.push(format!("{on} {}{off} {}{} $ {}wisp {bar}\x1b[m", fit(r, 20), swatch(t.bg), ink(t.accent), ink(t.fg)));
+                        } else { lines.push(format!("{on} {}{off}", fit(r, width.saturating_sub(1)))); }
+                    }
+                    if rows.is_empty() { lines.push("\x1b[2m No match\x1b[m".into()); }
+                    footer = "Enter: choose   Esc: cancel";
+                }
+            }
+        } else {
+            let rows = self.rows();
+            let label = (width / 2).min(26);
+            for (i, r) in rows.iter().enumerate().skip(self.top).take(room) {
+                self.zones.push((HEAD + lines.len(), Zone::Item(i)));
+                let (l, mut v, own) = self.describe(r);
+                if let Row::Setting(Setting { kind: Kind::Bool, .. }) = r { v = if v == "true" { "[x] on".into() } else { "[ ] off".into() }; }
+                let mark = if own { "*" } else { " " };
+                let chip = if let Row::Color(k, _) = r { swatch(self.color(k)) + "    \x1b[m " } else { String::new() };
+                let rest = width.saturating_sub(label + 3 + if chip.is_empty() { 0 } else { 5 });
+                let v = fit(&v, rest);
+                lines.push(if i == self.at { format!("\x1b[7m {} \x1b[27m{mark}{chip}\x1b[1m{v}\x1b[m", fit(&l, label)) } else { format!(" {} \x1b[33m{mark}\x1b[m{chip}{v}", fit(&l, label)) });
+            }
+            if let Some(r) = rows.get(self.at) { let (a, b) = self.help(r); (help, hint) = (a, b.into()); }
+        }
+        let title = " wisp settings";
+        let mut path = self.doc.path.to_string_lossy().into_owned();
+        if let Some(p) = std::env::var("HOME").ok().filter(|h| h.len() > 1).and_then(|h| path.strip_prefix(&h).map(|p| format!("~{p}"))) { path = p; }
+        // The end of a long path matters most.
+        let over = path.chars().count().saturating_sub(cols.saturating_sub(title.len() + 3));
+        if over > 0 { path = "…".chars().chain(path.chars().skip(over + 1)).collect(); }
+        let mut out = String::from("\x1b[?2026h\x1b[?25l\x1b[H");
+        out += &format!("\x1b[1m{title}\x1b[m  \x1b[2m{}\x1b[m\x1b[K\r\n\x1b[K", fit(&path, cols.saturating_sub(title.len() + 3)));
+        for y in 0..room {
+            out += "\r\n";
+            if side > 0 {
+                let name = PAGES.get(y).copied().unwrap_or("");
+                if !name.is_empty() { self.zones.push((HEAD + y, Zone::Page(y))); }
+                out += &if y == self.page { format!("\x1b[1;34m {} \x1b[m", fit(&format!("> {name}"), side - 2)) } else { format!(" {} ", fit(&format!("  {name}"), side - 2)) };
+                out += "\x1b[2m│\x1b[m ";
+            }
+            if let Some(l) = lines.get(y) { out += l; }
+            out += "\x1b[K";
+        }
+        let paged = if side == 0 { format!("[{}/{}] {}: ", self.page + 1, PAGES.len(), PAGES[self.page]) } else { String::new() };
+        let status = match &self.note { Some((n, bad)) => format!("\x1b[{}m{}\x1b[m", if *bad { 31 } else { 32 }, fit(n, cols.saturating_sub(2))), None => fit(&hint, cols.saturating_sub(2)) };
+        let foot = [String::new(), fit(&(paged + &help), cols.saturating_sub(2)), status, format!("\x1b[2m{}\x1b[m", fit(footer, cols.saturating_sub(2)))];
+        for f in foot.iter().take(height.saturating_sub(HEAD)) { out += &format!("\r\n {f}\x1b[K"); }
+        out += "\x1b[J";
+        if let Some((x, y)) = cursor { out += &format!("\x1b[{};{}H\x1b[?25h", y + 1, x + 1); }
+        out += &self.preview();
+        out + "\x1b[?2026l"
+    }
+
+    /// While choosing a theme, shows this whole tab in the highlighted one.
+    fn preview(&mut self) -> String {
+        let theme = match &self.popup {
+            Some(Popup::List { at, goal: Goal::Set(Setting { kind: Kind::Theme, .. }), .. }) => self.filtered().get(*at).cloned(),
+            _ => None,
+        };
+        let Some(name) = theme else {
+            // A chosen theme takes a moment to load; going back at once would flicker.
+            if std::mem::take(&mut self.previewing) { self.reset_colors_at = Some(Instant::now() + Duration::from_millis(400)); }
+            return String::new();
+        };
+        self.previewing = true;
+        self.reset_colors_at = None;
+        let t = config::load_theme(&name, &self.doc.path, &mut vec![]);
+        let rgb = |c: u32| format!("rgb:{:02x}/{:02x}/{:02x}", c >> 16 & 255, c >> 8 & 255, c & 255);
+        let mut s: String = t.ansi.iter().enumerate().map(|(i, c)| format!("\x1b]4;{i};{}\x1b\\", rgb(*c))).collect();
+        for (n, c) in [(10, t.fg), (11, t.bg), (12, t.cursor)] { s += &format!("\x1b]{n};{}\x1b\\", rgb(c)); }
+        s
+    }
+}
+
+impl Popup { fn goal(&self) -> &Goal { match self { Popup::Text { goal, .. } | Popup::List { goal, .. } => goal } } }
+
+const COLOR_KEYS: [&str; 16] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "bright_black", "bright_red", "bright_green",
+    "bright_yellow", "bright_blue", "bright_magenta", "bright_cyan", "bright_white"];
+
+fn unescape(s: &str) -> String {
+    let (mut out, mut it) = (String::new(), s.chars());
+    while let Some(c) = it.next() {
+        if c != '\\' { out.push(c); continue; }
+        match it.next() {
+            Some('n') => out.push('\n'), Some('r') => out.push('\r'), Some('t') => out.push('\t'), Some('e') => out.push('\x1b'),
+            // As shown by escape_debug, e.g. \u{1b}
+            Some('u') => {
+                let hex: String = it.by_ref().skip_while(|c| *c == '{').take_while(|c| *c != '}').collect();
+                out.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+            }
+            Some(c) => out.push(c),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+const ENTER: &[u8] = b"\x1b[22;0t\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b]0;Settings\x07";
+const RESET_COLORS: &str = "\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\";
+const LEAVE: &[u8] = b"\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l\x1b[23;0t";
+
+/// Opens the file in the user's own text editor.
+fn open_file(tty: &Tty, path: &Path) -> Result<(), String> {
+    let exists = |n: &str| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(n).is_file());
+    let own = ["VISUAL", "EDITOR"].iter().filter_map(|v| std::env::var(v).ok()).find(|v| !v.trim().is_empty());
+    let editor = own.or_else(|| ["nano", "vim", "vi", "micro", "emacs"].iter().find(|e| exists(e)).map(|e| e.to_string())).ok_or("No text editor found; set $EDITOR")?;
+    let _ = tty.write(LEAVE);
+    tty.restore();
+    // Through the shell, because $EDITOR may contain arguments.
+    let status = std::process::Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(path).status();
+    tty.raw();
+    let _ = tty.write(ENTER);
+    match status { Ok(s) if s.success() => Ok(()), Ok(s) => Err(format!("{editor} ended with {s}")), Err(e) => Err(format!("{editor}: {e}")) }
+}
+
+extern "C" fn on_resize(_: libc::c_int) {}
+
+pub fn run(path: &Path) -> i32 {
+    let fail = |e: String| { eprintln!("wisp config: {e}"); 1 };
+    let tty = match Tty::open() { Ok(t) => t, Err(e) => return fail(format!("needs a terminal: {e}")) };
+    let doc = match Doc::open(path) { Ok(d) => d, Err(e) => { drop(tty); return fail(format!("{}: {e}", path.display())); } };
+    // The handler does nothing; the signal just ends the wait below, so that the new size is seen.
+    // SAFETY: an empty handler is safe to run at any time.
+    unsafe { libc::signal(libc::SIGWINCH, on_resize as extern "C" fn(libc::c_int) as libc::sighandler_t); }
+    let size = |t: &Tty| { let d = t.size(); (d.cols, d.rows) };
+    let mut ed = Editor::new(doc, size(&tty));
+    let _ = tty.write(ENTER);
+    let mut buf = vec![];
+    'main: loop {
+        ed.size = size(&tty);
+        if tty.write(ed.draw().as_bytes()).is_err() { break; }
+        let wait = if !buf.is_empty() { Duration::from_millis(40) } else {
+            ed.reset_colors_at.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()))
+        };
+        let Ok(more) = tty.read(&mut buf, wait) else { break };
+        if ed.reset_colors_at.is_some_and(|t| t <= Instant::now()) { ed.reset_colors_at = None; let _ = tty.write(RESET_COLORS.as_bytes()); }
+        if ed.doc.refresh() { ed.cfg = Editor::effective(&ed.doc.path); }
+        for k in keys(&mut buf, !more) {
+            if k == In::Char('e') && ed.popup.is_none() {
+                let r = open_file(&tty, &ed.doc.path);
+                ed.doc.refresh();
+                ed.say(r, "");
+                ed.note = ed.note.take().filter(|n| n.1);
+                continue;
+            }
+            if !ed.key(k) { break 'main; }
+        }
+    }
+    let _ = tty.write(RESET_COLORS.as_bytes());
+    let _ = tty.write(LEAVE);
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all() -> impl Iterator<Item = &'static Setting> { APPEARANCE.iter().chain(WINDOW).chain(BEHAVIOR) }
+
+    fn editor(name: &str, text: &str) -> Editor {
+        let dir = std::env::temp_dir().join(format!("wisp-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), text).unwrap();
+        Editor::new(Doc::open(&dir.join("config.toml")).unwrap(), (100, 30))
+    }
+    fn send(e: &mut Editor, keys_: &str) { let mut b = keys_.as_bytes().to_vec(); for k in keys(&mut b, true) { assert!(e.key(k)); e.draw(); } }
+    fn text(e: &Editor) -> String { std::fs::read_to_string(&e.doc.path).unwrap() }
+    fn done(e: Editor) {
+        let (_, w) = Config::load(&e.doc.path, &[]).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        std::fs::remove_dir_all(e.doc.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn menu_and_shipped_config_agree() {
+        let d: DocumentMut = DEFAULT_CONFIG.parse().unwrap();
+        for (name, item) in d.iter() {
+            let keys: Vec<(&str, &str)> = match item.as_table() { Some(t) => t.iter().map(|(k, _)| (name, k)).collect(), None => vec![("", name)] };
+            for (s, k) in keys { assert!(all().any(|x| (x.section, x.key) == (s, k)), "{s}.{k} is missing from the menu"); }
+        }
+        let e = editor("agree", "");
+        for s in all().filter(|s| s.key != "shell") { assert!(e.default_of(s).is_some(), "{} is missing from the shipped config", s.key); }
+        // Both ends of every range must be accepted by the real parser.
+        for s in all() {
+            let ends: Vec<Value> = match s.kind {
+                Kind::Int { lo, hi, .. } => vec![lo.into(), hi.into()], Kind::Float { lo, hi, .. } => vec![lo.into(), hi.into()],
+                Kind::Choice(c) => c.iter().map(|c| (*c).into()).collect(), Kind::Bool => vec![true.into()], _ => vec![],
+            };
+            for v in ends {
+                let line = if s.section.is_empty() { format!("{}={v}", s.key) } else { format!("{}.{}={v}", s.section, s.key) };
+                assert_eq!(Config::load(Path::new("/nonexistent"), &[line]).unwrap().1, Vec::<String>::new());
+            }
+        }
+        assert!(ACTIONS.iter().all(|a| parse_action(a).is_some()));
+        done(e);
+    }
+
+    #[test]
+    fn edits_keep_everything_else() {
+        let mut e = editor("edits", DEFAULT_CONFIG);
+        send(&mut e, "jj\x1b[C\x1b[C"); // font size 11 -> 12
+        assert_eq!(text(&e), DEFAULT_CONFIG.replace("size = 11.0 ", "size = 12.0 "));
+        send(&mut e, "\r\x1524.5\r");
+        assert!(text(&e).contains("size = 24.5 "));
+        send(&mut e, "\r\x15999\r");
+        assert!(matches!(&e.popup, Some(Popup::Text { error: Some(_), .. })));
+        send(&mut e, "\x1b");
+        send(&mut e, "r");
+        assert_eq!(text(&e), DEFAULT_CONFIG);
+        send(&mut e, "uuuu");
+        assert_eq!(text(&e), DEFAULT_CONFIG);
+        send(&mut e, "\x1b[H\rnord\r"); // the theme list
+        assert_eq!(text(&e), DEFAULT_CONFIG.replace("theme = \"wisp\"", "theme = \"nord\""));
+        done(e);
+    }
+
+    #[test]
+    fn colors_keys_and_variables() {
+        let mut e = editor("tables", DEFAULT_CONFIG);
+        send(&mut e, "4j\r\x15123456\r");
+        assert_eq!(e.color("background"), 0x123456);
+        send(&mut e, "r");
+        assert_eq!(text(&e), DEFAULT_CONFIG);
+        send(&mut e, "5\rctrl+shift+g\rsend\r");
+        send(&mut e, "git status\\n\r");
+        assert!(text(&e).contains("\"ctrl+shift+g\" = \"send:git status\\n\""), "{}", text(&e));
+        send(&mut e, "aCtrl+Shift+C\rsearch\r");
+        assert!(text(&e).contains("\"ctrl+shift+c\" = \"search\""));
+        send(&mut e, "\x1b[Hjd"); // first own key
+        assert!(!text(&e).contains("ctrl+shift+g\" = \"send:git status\\n\"\n\"") );
+        send(&mut e, "6\rMY_VAR\r");
+        send(&mut e, "a \"b\"\r");
+        assert_eq!(e.cfg.env["MY_VAR"], "a \"b\"");
+        send(&mut e, "jd");
+        assert!(e.cfg.env.is_empty());
+        send(&mut e, "u");
+        assert_eq!(e.cfg.env.len(), 1);
+        done(e);
+    }
+
+    #[test]
+    fn shell_line_and_sparse_files() {
+        let mut e = editor("shell", "# mine\n[font]\nsize = 9\n");
+        send(&mut e, "3\rfish -l 'a b'\r");
+        assert_eq!(e.cfg.shell.as_ref().unwrap(), &["fish", "-l", "a b"]);
+        assert_eq!(e.describe(&e.rows()[0]).1, "fish -l 'a b'");
+        send(&mut e, "\r\x15\r");
+        assert_eq!(e.cfg.shell, None);
+        send(&mut e, "1jj\x1b[D");
+        assert!(text(&e).starts_with("# mine\n[font]\nsize = 8.5\n"), "{}", text(&e));
+        send(&mut e, "2jr");
+        assert!(!text(&e).contains("tab_buttons"));
+        done(e);
+        assert!(words("a 'b").is_err());
+        assert_eq!(words("a \"b c\" d\\ e ''").unwrap(), ["a", "b c", "d e", ""]);
+    }
+
+    #[test]
+    fn removing_a_line_keeps_comments_above_it() {
+        for (t, want) in [
+            ("[env]\n# one\nA = \"1\"\n# two\nB = \"2\"\n", "[env]\n# one\n# two\nB = \"2\"\n"),
+            ("[env]\n# one\nA = \"1\"\n\n[keys]\n", "[env]\n# one\n\n[keys]\n"),
+            ("[env]\n# one\nA = \"1\"\n# end\n", "[env]\n# one\n# end\n"),
+        ] {
+            let mut e = editor("comments", t);
+            e.doc.put("env", "A", None).unwrap();
+            assert_eq!(text(&e), want);
+            done(e);
+        }
+    }
+
+    #[test]
+    fn broken_files_are_left_alone() {
+        let mut e = editor("broken", "a = = 1\n");
+        assert!(e.doc.error.as_ref().unwrap().starts_with("Line 1"));
+        send(&mut e, "\rjr\x1b[C");
+        assert!(e.doc.put("font", "size", Some(3.into())).is_err());
+        assert_eq!(text(&e), "a = = 1\n");
+        std::fs::write(&e.doc.path, "theme = \"nord\"\n").unwrap();
+        assert!(e.doc.refresh() && e.doc.error.is_none());
+        done(e);
+    }
+
+    #[test]
+    fn draws_at_any_size() {
+        let mut e = editor("sizes", DEFAULT_CONFIG);
+        for w in (1..130).step_by(7) { for h in 1..40 { e.size = (w, h); for p in 0..6 {
+            e.go(p);
+            e.at = 99;
+            let s = e.draw();
+            assert!(s.matches("\r\n").count() < h.max(7));
+            e.activate();
+            e.draw();
+            e.popup = None;
+        } } }
+        done(e);
+    }
+}

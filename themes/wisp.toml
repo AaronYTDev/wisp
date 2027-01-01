@@ -1,0 +1,9 @@
+background = "#14161b"
+foreground = "#d7dae0"
+cursor     = "#8ab4f8"
+selection  = "#2f3a4f"
+accent     = "#8ab4f8"
+palette = [
+  "#23262e", "#f07178", "#a5d6a7", "#ffcb6b", "#82aaff", "#c792ea", "#7fdbca", "#c5c8d0",
+  "#5c6370", "#ff8b92", "#b9e6bb", "#ffd98a", "#9cbcff", "#d8a9f5", "#9aeadb", "#ffffff",
+]
