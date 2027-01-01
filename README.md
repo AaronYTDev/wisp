@@ -10,13 +10,22 @@ A lightweight, fast, easily customizable terminal for Linux.
 curl -fsSL https://raw.githubusercontent.com/AaronYTDev/wisp/main/install.sh | sh
 ```
 
-This downloads the source, builds it (a few minutes), installs wisp to `~/.local/bin` and adds a menu
-entry. It needs no root, but does need [Rust](https://rustup.rs) 1.91 or newer and a C compiler. Run
-it again to update. From a copy of the source, run `./install.sh` instead.
+This downloads the binary of the [latest release](https://github.com/AaronYTDev/wisp/releases/latest)
+(x86_64 or aarch64, glibc 2.35 or newer), installs it to `~/.local/bin` and adds a menu entry. It needs
+no root. Run it again to update.
 
-GitHub also builds binaries for x86_64 and aarch64 (glibc 2.35 or newer) on every change: open the
-latest run on the [Actions page](https://github.com/AaronYTDev/wisp/actions/workflows/build.yml) and
-download one under Artifacts (needs a GitHub login).
+To build the newest source instead, add `--source` or `-s`. This takes a few minutes and needs
+[Rust](https://rustup.rs) 1.91 or newer and a C compiler:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AaronYTDev/wisp/main/install.sh | sh -s -- --source
+```
+
+From a copy of the source, `./install.sh --source` builds that copy.
+
+GitHub also builds binaries of every change: open the latest run on the
+[Actions page](https://github.com/AaronYTDev/wisp/actions/workflows/build.yml) and download one under
+Artifacts (needs a GitHub login).
 
 To uninstall, delete `~/.local/bin/wisp`, `~/.local/share/applications/wisp.desktop` and `~/.config/wisp`.
 
@@ -100,7 +109,7 @@ Tests: `cargo test`. `FUZZ=4000 cargo test hostile` sends more random image comm
 
 Escape sequences and scrollback are handled by the `alacritty_terminal` library.
 Kitty's keyboard protocol is supported. Not supported: ligatures, split panes, Sixel images. X11 by default (works on Wayland through
-XWayland); `./install.sh --features wayland` builds native Wayland support.
+XWayland); `./install.sh --source --features wayland` builds native Wayland support.
 
 ## License
 
