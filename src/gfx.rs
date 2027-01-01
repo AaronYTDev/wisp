@@ -407,6 +407,9 @@ impl Graphics {
 
     fn layer(&mut self) -> &mut Layer { &mut self.layers[self.alt as usize] }
     pub fn is_empty(&self) -> bool { self.layers[self.alt as usize].places.is_empty() }
+    /// Whether images asked for by `collect` are still being prepared on other threads.
+    #[cfg(test)]
+    pub fn pending(&self) -> bool { self.layers[self.alt as usize].places.iter().any(|p| p.cache.iter().any(|c| c.slot.get().is_none())) }
 
     pub fn configure(&mut self, cell: (u32, u32), limit: usize, enabled: bool) {
         self.limit = limit;

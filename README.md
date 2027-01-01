@@ -14,6 +14,10 @@ This downloads the source, builds it (a few minutes), installs wisp to `~/.local
 entry. It needs no root, but does need [Rust](https://rustup.rs) 1.91 or newer and a C compiler. Run
 it again to update. From a copy of the source, run `./install.sh` instead.
 
+GitHub also builds binaries for x86_64 and aarch64 (glibc 2.35 or newer) on every change: open the
+latest run on the [Actions page](https://github.com/AaronYTDev/wisp/actions/workflows/build.yml) and
+download one under Artifacts (needs a GitHub login).
+
 To uninstall, delete `~/.local/bin/wisp`, `~/.local/share/applications/wisp.desktop` and `~/.config/wisp`.
 
 ## Customizing

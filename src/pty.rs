@@ -560,13 +560,14 @@ mod tests {
         fn image(&mut self, id: u32, cols: u32, rows: u32) -> &mut Self { self.feed(&format!("\x1b_Ga=T,q=2,i={id},s=1,v=1,c={cols},r={rows};AAAA/w==\x1b\\")) }
         /// Rows of the screen on which an image is visible.
         fn seen(&mut self) -> Vec<(i32, i32)> {
-            for _ in 0..200 {
-                let offset = self.term.grid().display_offset() as i32;
-                let v = self.gfx.collect(offset, self.term.screen_lines() as i32, 80, &[]).0;
-                if !v.is_empty() || self.gfx.is_empty() { return v.iter().map(|d| d.rows).collect(); }
-                std::thread::sleep(Duration::from_millis(5));
+            let (offset, rows) = (self.term.grid().display_offset() as i32, self.term.screen_lines() as i32);
+            self.gfx.collect(offset, rows, 80, &[]);
+            let start = Instant::now();
+            while self.gfx.pending() {
+                assert!(start.elapsed() < Duration::from_secs(30), "images never became ready");
+                std::thread::sleep(Duration::from_millis(1));
             }
-            vec![]
+            self.gfx.collect(offset, rows, 80, &[]).0.iter().map(|d| d.rows).collect()
         }
         fn cursor(&self) -> (i32, usize) { let p = self.term.grid().cursor.point; (p.line.0, p.column.0) }
         fn resize(&mut self, cols: usize, rows: usize) { self.gfx.resize(&mut self.term, TermSize::new(cols, rows)); }
