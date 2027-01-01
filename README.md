@@ -78,3 +78,8 @@ Tests: `cargo test`. `FUZZ=4000 cargo test hostile` sends more random image comm
 Escape sequences and scrollback are handled by the `alacritty_terminal` library.
 Kitty's keyboard protocol is supported. Not supported: ligatures, split panes, Sixel images. X11 by default (works on Wayland through
 XWayland); `./install.sh --features wayland` builds native Wayland support.
+
+## License
+
+GPL-3.0-or-later: see [LICENSE](LICENSE). You may use, change and share wisp, but versions you
+distribute must stay under the same license, with their source code available.
