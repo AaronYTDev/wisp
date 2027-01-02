@@ -88,6 +88,17 @@ jobs:
           lipo -create -output wisp target/x86_64-apple-darwin/release/wisp target/aarch64-apple-darwin/release/wisp
           packaging/macos.sh wisp wisp-macos.pkg
           shasum -a 256 wisp-macos.pkg > wisp-macos.pkg.sha256
+      - name: Install with install.sh
+        run: |
+          export WISP_DOWNLOAD="file://$PWD"
+          sh < install.sh
+          test -x /Applications/wisp.app/Contents/MacOS/wisp
+          wisp --version || ~/.local/bin/wisp --version
+          # Updates what it installed.
+          sh < install.sh
+          # Without a folder it may write to, and then over a package installed by root.
+          sudo chown -R root:wheel /Applications/wisp.app
+          sh < install.sh
       - name: Install the package and open a window
         run: |
           sudo installer -pkg wisp-macos.pkg -target /
