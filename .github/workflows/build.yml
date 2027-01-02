@@ -1,6 +1,6 @@
 # Tests and builds wisp on every push and pull request; the binaries are attached to the run.
-# Pushing a tag such as v0.2.0 also publishes them as a release. So does "Run workflow" on the Actions page
-# with its release box ticked, which makes the tag itself.
+# When main has a version in Cargo.toml that is not released yet, they are also published as a release, with
+# its tag. Pushing a tag such as v0.2.0 does the same.
 name: Build
 
 on:
@@ -9,11 +9,6 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      release:
-        description: Release the version in Cargo.toml
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -113,7 +108,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: (github.event_name == 'push' && github.ref_type == 'tag') || (inputs.release && github.ref == 'refs/heads/main')
+    if: github.event_name != 'pull_request' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main')
     needs: [build, macos]
     runs-on: ubuntu-latest
     permissions:
@@ -135,10 +130,9 @@ jobs:
             set -- --verify-tag
           else
             tag=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-            # Without this, a version that is already out would only fail with an unclear message.
             if gh release view "$tag" > /dev/null 2>&1; then
-              echo "::error::$tag is already released. Raise the version in Cargo.toml first."
-              exit 1
+              echo "::notice::$tag is already released. Raise the version in Cargo.toml for a new release."
+              exit 0
             fi
             set -- --target "$GITHUB_SHA"
           fi
