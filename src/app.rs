@@ -100,6 +100,10 @@ struct Pane {
     /// When the running command was started.
     started: Option<Instant>,
     progress: Option<u8>,
+    /// The command it was started with, if that is not the shell.
+    run: Option<Vec<String>>,
+    /// How the last command ended, if that was while the tab was not open.
+    ended: Option<u8>,
     marks: Vec<(usize, RegexSearch)>,
     /// The program ended, and the pane stays until a key is pressed.
     dead: bool,
@@ -179,6 +183,8 @@ struct App {
     tabs: Vec<Tab>,
     active: usize,
     /// Tabs by when they were used, the latest first.
+    /// Names and folders of closed tabs, to open them again.
+    closed: Vec<(Option<String>, Option<PathBuf>)>,
     recent: Vec<u64>,
     next_id: u64,
     size: (usize, usize),
@@ -263,7 +269,7 @@ pub fn run(args: Args) -> Result<(), String> {
     let now = Instant::now();
     let mut app = App {
         pal: Palette::new(&cfg, true), fonts, zoom: 0.0, scale: 1.0,
-        args, cfg, proxy, window: None, surface: None, clipboard: None, buffers: HashMap::new(), socket: None, following: false, tabs: vec![], active: 0, recent: vec![], next_id: 1,
+        args, cfg, proxy, window: None, surface: None, clipboard: None, buffers: HashMap::new(), socket: None, following: false, closed: vec![], tabs: vec![], active: 0, recent: vec![], next_id: 1,
         size: (1, 1), old_bar: vec![], back: None, animate_at: None, cursor_was: None, trail: None, dirty: true, full: true, last_frame: None,
         visible: true, focused: true, blink_on: true, blink_at: None, last_key: now, ime_at: (usize::MAX, 0),
         message: message.map(|m| (m, now + Duration::from_secs(10))), reload_at: None, popup: None, last_bell: None,
@@ -425,6 +431,7 @@ impl App {
 
     /// Starts a program in a terminal of its own.
     fn start(&mut self, id: u64, run: Option<Vec<String>>, dir: Option<PathBuf>, geo: Geo) -> Result<Pane, String> {
+        let own = run.clone();
         let command = run.or_else(|| self.cfg.shell_command());
         let mut env = self.cfg.env.clone();
         // Apps of a Mac start in / and without a language. Its usual way to start a shell hides the shell behind `login`.
@@ -459,7 +466,7 @@ impl App {
             self.cfg.image_memory << 20, self.cfg.images, Arc::new(move || wake.send_event(Event::Wakeup)))));
         let sender = pty::spawn(pty, term.clone(), gfx.clone(), listener.clone()).map_err(|e| e.to_string())?;
         let told = (ws.num_lines, ws.num_cols, ws.cell_width, ws.cell_height);
-        Ok(Pane { id, term, gfx, listener, pty: sender, pending, pid, tty, title: String::new(), settings: false, told, area: None, geo, bell: false, flash: None, started: None, progress: None,
+        Ok(Pane { id, term, gfx, listener, pty: sender, pending, pid, tty, title: String::new(), settings: false, told, area: None, geo, bell: false, flash: None, started: None, progress: None, ended: None, run: own,
             marks: vec![], dead: false, cells: vec![], old_cells: vec![], signs: vec![], old_signs: vec![], old_title: vec![], old_clear: 0 })
     }
 
@@ -583,6 +590,7 @@ impl App {
         (t.bell, t.activity) = (false, false);
         let k = t.active;
         t.panes[k].bell = false;
+        for p in &mut t.panes { p.ended = None; }
         if changed && self.focused { self.report_focus(true); }
         self.animate_at = None;
         self.full = true;
@@ -592,6 +600,11 @@ impl App {
 
     fn close_tab(&mut self, i: usize, el: &ActiveEventLoop) {
         if i >= self.tabs.len() { return; }
+        let t = &self.tabs[i];
+        if !t.pane().settings {
+            self.closed.push((t.name.clone(), t.pane().cwd()));
+            if self.closed.len() > 20 { self.closed.remove(0); }
+        }
         let id = self.tabs[i].id;
         for p in &self.tabs[i].panes { p.pty.send(Msg::Shutdown); }
         self.hook("tab_closed", &[]);
@@ -672,6 +685,7 @@ impl App {
                 "bell" => if t.bell { out += &self.cfg.tabs.bell },
                 "activity" => if t.activity { out += &self.cfg.tabs.activity },
                 "progress" => if let Some(n) = t.panes.iter().filter_map(|p| p.progress).min() { out += &format!("{n}% ") },
+                "status" => if let Some(s) = t.panes.iter().filter_map(|p| p.ended).max() { out += if s == 0 { "✓ " } else { "✗ " } },
                 "panes" => if t.panes.len() > 1 { out += &t.panes.len().to_string() },
                 "layout" => out += config::LAYOUTS.iter().find(|l| l.1 == if t.plan.zoomed { Layout::Stack } else { t.plan.layout }).map_or("", |l| l.0),
                 "program" => out += &p.program().unwrap_or_default(),
@@ -695,6 +709,8 @@ impl App {
                 match w.first() {
                     Some(m) => self.say(m.clone()),
                     None if announce => self.say("config reloaded"),
+                    // A session is saved beside the config, which leads here too.
+                    None if self.message.as_ref().is_some_and(|m| m.0.starts_with("saved to ")) => {}
                     None => self.message = None,
                 }
                 c
@@ -886,6 +902,7 @@ impl App {
             Notice::Done(status) => {
                 p.progress = None;
                 let Some(time) = p.started.take().map(|t| t.elapsed()) else { return };
+                if i != self.active { p.ended = status.map(|s| (s != 0) as u8); self.dirty = true; }
                 let title = Self::pane_title(p).to_string();
                 let code = status.map_or(String::new(), |s| s.to_string());
                 if self.cfg.notify_after > 0 && away && time.as_secs() >= self.cfg.notify_after as u64 {

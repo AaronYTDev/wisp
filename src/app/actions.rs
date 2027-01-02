@@ -1,6 +1,7 @@
 //! The keyboard, and everything keys and the palette can do.
 use super::*;
 use crate::config::{Action, BindKey, Dir, Hint};
+use crate::guard;
 use crate::input;
 use crate::layout::neighbor;
 use crate::popup::{self, Choice, Mark, Pick, Then, letters};
@@ -16,6 +17,20 @@ use arboard::{GetExtLinux, LinuxClipboardKind, SetExtLinux};
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+
+/// The line the cursor is in, with all its rows, unless a program uses the whole screen.
+fn typed_line<T>(term: &term::Term<T>) -> Option<String> {
+    if term.mode().contains(TermMode::ALT_SCREEN) { return None; }
+    let (grid, cols) = (term.grid(), term.columns());
+    let (mut from, mut to) = (grid.cursor.point.line, grid.cursor.point.line);
+    let goes_on = |l: Line| grid[l][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+    while from > term.topmost_line() && goes_on(from - 1) && (to - from) < 50 { from -= 1; }
+    while to < term.bottommost_line() && goes_on(to) && (to - from) < 50 { to += 1; }
+    Some((from.0..=to.0).flat_map(|l| (0..cols).map(move |c| (l, c))).map(|(l, c)| grid[Line(l)][Column(c)].c).collect())
+}
+
+/// The most matches of a search that are counted.
+const MATCHES: usize = 1000;
 
 impl App {
     // ---- Clipboard ----------------------------------------------------------------------------
@@ -51,7 +66,12 @@ impl App {
 
     fn paste_text(&mut self, mut text: String) {
         if self.cfg.paste_trim { text.truncate(text.trim_end().len()); }
-        if self.cfg.confirm_paste && text.chars().any(|c| c.is_control() && c != '\t') {
+        // Shells run a line as soon as it ends, unless they know it was pasted.
+        let why = (self.cfg.confirm_danger && text.contains(['\n', '\r'])).then(|| text.lines().find_map(|l| guard::danger(l, &self.cfg.confirm_words))).flatten();
+        if let Some(why) = why {
+            self.popup = Some(Popup::Ask { text: format!("{why}. Paste it anyway?"), then: Then::Paste(text) });
+            self.dirty = true;
+        } else if self.cfg.confirm_paste && text.chars().any(|c| c.is_control() && c != '\t') {
             let (lines, first) = (text.lines().count(), text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).take(40).collect::<String>());
             self.popup = Some(Popup::Ask { text: format!("Paste {lines} lines, from \"{first}\"?"), then: Then::Paste(text) });
             self.dirty = true;
@@ -101,6 +121,12 @@ impl App {
             Action::PasteSelection => self.paste(true),
             Action::NewTab => if let Err(e) = self.new_tab(None, None) { self.say(e) },
             Action::NewTabWith(s) => if let Err(e) = self.new_tab(shell_line(&s), None) { self.say(e) },
+            Action::ReopenTab => match self.closed.pop() {
+                Some((name, dir)) => match self.new_tab(None, dir) { Ok(()) => { self.tabs[self.active].name = name; self.update_title(); } Err(e) => self.say(e) },
+                None => self.say("no closed tab to open again"),
+            },
+            Action::CopyMode => { self.pane().term.lock().toggle_vi_mode(); self.dirty = true; }
+            Action::SaveSession(f) => self.save_session(&f),
             Action::CloseTab => self.ask_close_tab(self.active, el),
             Action::NextTab => self.select_tab((self.active + 1) % n),
             Action::PrevTab => self.select_tab((self.active + n - 1) % n),
@@ -225,7 +251,7 @@ impl App {
             Action::SelectAll | Action::SelectWord | Action::SelectLine | Action::SelectOutput | Action::ExtendSelection => self.select_here(&a),
             Action::OpenLink => if let Some((_, _, url)) = self.link_at() { self.open(&url); },
 
-            Action::Search => self.open_popup(Popup::Search { query: String::new(), found: true }),
+            Action::Search => self.open_popup(Popup::Search { query: String::new(), found: true, pattern: false, place: String::new() }),
             Action::Hints(what, re) => self.hints(what, &re),
             Action::Unicode => self.open_popup(Popup::Unicode(String::new())),
             Action::Palette => { let all = popup::palette(&self.cfg); self.open_popup(Popup::List { title: "do", all, query: String::new(), at: 0 }); }
@@ -323,12 +349,12 @@ impl App {
 
     /// Finds the next match and selects it, which also highlights it and lets it be copied.
     fn find(&mut self, dir: Direction, again: bool) {
-        let Some(Popup::Search { query, .. }) = &self.popup else { return };
-        let query = query.clone();
+        let Some(Popup::Search { query, pattern, .. }) = &self.popup else { return };
+        let (query, pattern) = (query.clone(), *pattern);
         let mut term = self.pane().term.lock();
         let current = term.selection.as_ref().and_then(|x| x.to_range(&term));
         let escaped: String = query.chars().flat_map(|c| {
-            let special = c.is_ascii_punctuation();
+            let special = !pattern && c.is_ascii_punctuation();
             special.then_some('\\').into_iter().chain([c])
         }).collect();
         let bottom = Point::new(term.bottommost_line(), term.last_column());
@@ -337,10 +363,16 @@ impl App {
             (Some(r), Direction::Right) if again => r.end.add(&*term, Boundary::None, 1),
             _ => bottom,
         };
+        let mut place = String::new();
         let hit = if query.is_empty() { None } else {
             RegexSearch::new(&escaped).ok().and_then(|mut re| {
                 let side = if dir == Direction::Left { Side::Right } else { Side::Left };
-                term.search_next(&mut re, origin, dir, side, None)
+                let hit = term.search_next(&mut re, origin, dir, side, None)?;
+                // Counting a very long history would make typing slow.
+                let all: Vec<Point> = RegexIter::new(Point::new(term.topmost_line(), Column(0)), bottom, Direction::Right, &term, &mut re).take(MATCHES).map(|m| *m.start()).collect();
+                let more = if all.len() == MATCHES { "+" } else { "" };
+                place = match all.iter().position(|p| p == hit.start()) { Some(i) => format!("{}/{}{more}", i + 1, all.len()), None => format!("{}{more}", all.len()) };
+                Some(hit)
             })
         };
         let ok = hit.is_some() || query.is_empty();
@@ -348,10 +380,11 @@ impl App {
             let mut sel = Selection::new(SelectionType::Simple, *m.start(), Side::Left);
             sel.update(*m.end(), Side::Right);
             term.scroll_to_point(*m.start());
+            if term.mode().contains(TermMode::VI) { term.vi_goto_point(*m.start()); }
             sel
         });
         drop(term);
-        if let Some(Popup::Search { found, .. }) = &mut self.popup { *found = ok; }
+        if let Some(Popup::Search { found, place: p, .. }) = &mut self.popup { (*found, *p) = (ok, place); }
         self.dirty = true;
     }
 
@@ -380,6 +413,10 @@ impl App {
                     _ => {}
                 }
                 return;
+            }
+            Key::Named(NamedKey::Tab) if matches!(self.popup, Some(Popup::Search { .. })) => {
+                if let Some(Popup::Search { pattern, .. }) = &mut self.popup { *pattern = !*pattern; }
+                return self.find(Direction::Left, false);
             }
             Key::Named(NamedKey::Backspace) => true,
             _ if self.mods.control_key() || self.mods.alt_key() => return,
@@ -412,6 +449,11 @@ impl App {
                 match then {
                     _ if !yes => {}
                     Then::Paste(t) => self.paste_now(&t),
+                    Then::Save(path, t) => self.write_session(&path, &t),
+                    Then::Type(all) => {
+                        for (id, b) in all { if let Some((i, k)) = self.find_pane(id) { self.tabs[i].panes[k].write(b); } }
+                        self.after_typing();
+                    }
                     Then::Reply(id, t) => if let Some((i, k)) = self.find_pane(id) { self.tabs[i].panes[k].write(t.into_bytes()); },
                 }
             }
@@ -499,8 +541,14 @@ impl App {
         if used { return; }
         if self.popup.is_some() { if pressed { self.popup_key(&ev, el); } return; }
         if self.pane().dead { if pressed && !input::is_modifier(&ev.logical_key) { self.swallowed.push(ev.physical_key); self.close_pane(self.active, self.tab().active, el); } return; }
+        if self.pane().term.lock().mode().contains(TermMode::VI) {
+            if pressed && !input::is_modifier(&ev.logical_key) { self.swallowed.push(ev.physical_key); self.copy_key(&ev); }
+            return;
+        }
+        let why = if pressed && self.cfg.confirm_danger && ev.logical_key == Key::Named(NamedKey::Enter) { self.targets().iter().find_map(|p| typed_line(&p.term.lock()).and_then(|l| guard::danger(&l, &self.cfg.confirm_words))) } else { None };
         // Each program may have asked for keys in another form.
         let mut typed = false;
+        let mut held = vec![];
         for p in self.targets() {
             let mode = *p.term.lock().mode();
             let b = if mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL) {
@@ -512,9 +560,63 @@ impl App {
             let Some(b) = b else { continue };
             // Releases and lone modifiers must not disturb the selection or scroll position.
             if pressed && !input::is_modifier(&ev.logical_key) { typed = true; }
-            p.write(b);
+            if why.is_some() { held.push((p.id, b)); } else { p.write(b); }
+        }
+        if let Some(why) = why {
+            self.swallowed.push(ev.physical_key);
+            self.popup = Some(Popup::Ask { text: format!("{why}. Run it anyway?"), then: Then::Type(held) });
+            self.dirty = true;
+            return;
         }
         if typed { self.after_typing(); }
+    }
+
+    /// A key while the cursor moves over the text to copy some of it.
+    fn copy_key(&mut self, ev: &KeyEvent) {
+        use alacritty_terminal::vi_mode::ViMotion as M;
+        let ctrl = self.mods.control_key();
+        let page = self.pane().geo.rows as i32;
+        self.dirty = true;
+        let named = match &ev.logical_key { Key::Named(n) => Some(*n), _ => None };
+        let c = match &ev.logical_key { Key::Character(s) => s.chars().next().unwrap_or(' '), _ => ' ' };
+        let mut term = self.pane().term.lock();
+        let motion = match (named, c) {
+            (Some(NamedKey::ArrowLeft), _) | (_, 'h') => M::Left, (Some(NamedKey::ArrowRight), _) | (_, 'l') => M::Right,
+            (Some(NamedKey::ArrowUp), _) | (_, 'k') => M::Up, (Some(NamedKey::ArrowDown), _) | (_, 'j') => M::Down,
+            (Some(NamedKey::Home), _) | (_, '0') => M::First, (Some(NamedKey::End), _) | (_, '$') => M::Last, (_, '^') => M::FirstOccupied,
+            (_, 'w') => M::SemanticRight, (_, 'b') if !ctrl => M::SemanticLeft, (_, 'e') => M::SemanticRightEnd, (_, 'W') => M::WordRight, (_, 'B') => M::WordLeft, (_, 'E') => M::WordRightEnd,
+            (_, 'H') => M::High, (_, 'M') => M::Middle, (_, 'L') => M::Low, (_, '%') => M::Bracket, (_, '{') => M::ParagraphUp, (_, '}') => M::ParagraphDown,
+            _ => {
+                let by = match (named, c) {
+                    (Some(NamedKey::PageUp), _) | (_, 'b') => -page, (Some(NamedKey::PageDown), _) => page, (_, 'f') if ctrl => page,
+                    (_, 'u') if ctrl => -page / 2, (_, 'd') if ctrl => page / 2, (_, 'g') => i32::MIN / 2, (_, 'G') => i32::MAX / 2, _ => 0,
+                };
+                if by != 0 {
+                    let at = term.vi_mode_cursor.point;
+                    let line = (at.line.0 + by).clamp(term.topmost_line().0, term.bottommost_line().0);
+                    term.vi_goto_point(Point::new(Line(line), at.column));
+                    return;
+                }
+                let kind = match c { 'v' if ctrl => Some(SelectionType::Block), 'v' => Some(SelectionType::Simple), 'V' => Some(SelectionType::Lines), _ => None };
+                if let Some(kind) = kind {
+                    let mut s = Selection::new(kind, term.vi_mode_cursor.point, Side::Left);
+                    s.include_all();
+                    // The same key again ends the selection.
+                    term.selection = if term.selection.as_ref().is_some_and(|o| o.ty == kind) { None } else { Some(s) };
+                    return;
+                }
+                let copy = c == 'y' || named == Some(NamedKey::Enter);
+                if copy || c == 'q' || named == Some(NamedKey::Escape) {
+                    drop(term);
+                    if copy && let Some(t) = self.selected() { self.set_clipboard(t, false); }
+                    let mut term = self.pane().term.lock();
+                    (term.selection, _) = (None, term.toggle_vi_mode());
+                    term.scroll_display(Scroll::Bottom);
+                } else if c == '/' { drop(term); self.open_popup(Popup::Search { query: String::new(), found: true, pattern: false, place: String::new() }); }
+                return;
+            }
+        };
+        term.vi_motion(motion);
     }
 
     pub(super) fn type_bytes(&mut self, bytes: Vec<u8>) {

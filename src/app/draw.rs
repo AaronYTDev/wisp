@@ -174,7 +174,8 @@ impl App {
             let term = p.term.lock();
             let (cols, rows) = (term.columns(), term.screen_lines());
             let Frame { cursor, clear, runs } = render::snapshot(&term, &self.pal, &mut view, &mut p.cells);
-            let seen = term.mode().contains(TermMode::SHOW_CURSOR);
+            let copying = term.mode().contains(TermMode::VI);
+            let seen = copying || term.mode().contains(TermMode::SHOW_CURSOR);
             let blinking = term.cursor_style().blinking && seen;
             let (offset, history) = (term.grid().display_offset(), term.grid().history_size());
             let (mut images, frame) = pty::lock(&p.gfx).collect(offset as i32, rows as i32, cols as i32, &runs);
@@ -207,9 +208,13 @@ impl App {
             let mut covered = false;
             if let Some(Some(n)) = names.get(i) { sheet.big(n); images.clear(); }
             if here {
+                // The text of such a link can claim to lead elsewhere, so show where it goes.
+                let target = self.link.as_ref().filter(|l| l.0 == l.1).map(|l| &l.2);
                 match (&self.popup, &self.message, &self.mode) {
                     (Some(pop), ..) if !matches!(pop, Popup::Panes { .. }) => { sheet.popup(pop); if matches!(pop, Popup::List { .. }) { images.clear(); } covered = !matches!(pop, Popup::Hints { .. }); }
+                    _ if target.is_some() => { sheet.line(&format!(" {}", target.map_or("", |t| t)), self.pal.theme.accent); covered = true; }
                     (_, Some((m, _)), _) => { sheet.line(&format!(" {m}"), self.pal.theme.accent); covered = true; }
+                    _ if copying && cursor.0 + 1 < rows => { sheet.line(" copy   v V Ctrl+V: select   y: copy   /: find   h j k l w b e 0 $ g G: move   Esc: leave", self.pal.theme.accent); covered = true; }
                     (_, _, Some(m)) => { sheet.line(&format!(" {m}   Esc: leave this mode"), self.pal.theme.accent); covered = true; }
                     _ => {}
                 }
@@ -356,10 +361,22 @@ impl App {
     /// Prepares the picture behind the text for the window's size.
     pub(super) fn load_back(&mut self) {
         let c = &self.cfg.back;
-        if c.image.is_empty() && c.logo.is_empty() { self.back = None; return; }
+        if c.image.is_empty() && c.logo.is_empty() && c.gradient.is_empty() { self.back = None; return; }
         let (w, h) = self.size;
         let bg = self.pal.theme.bg;
         let mut out = vec![0xff00_0000 | bg; w * h];
+        if c.gradient.len() > 1 {
+            let (dy, dx) = (c.gradient_angle as f32).to_radians().sin_cos();
+            // The corners are the ends, whatever the angle.
+            let half = (w as f32 * dx.abs() + h as f32 * dy.abs()).max(1.0) / 2.0;
+            let last = c.gradient.len() - 1;
+            for (i, p) in out.iter_mut().enumerate() {
+                let (x, y) = ((i % w) as f32 - w as f32 / 2.0, (i / w) as f32 - h as f32 / 2.0);
+                let t = ((x * dx + y * dy) / half / 2.0 + 0.5).clamp(0.0, 1.0) * last as f32;
+                let k = (t as usize).min(last - 1);
+                *p = 0xff00_0000 | mix(c.gradient[k], c.gradient[k + 1], ((t - k as f32) * 255.0) as u32);
+            }
+        }
         let mut problem = None;
         let mut read = |name: &str| -> Option<Arc<Source>> {
             if name.is_empty() { return None; }

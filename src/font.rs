@@ -42,6 +42,8 @@ impl Face {
 pub type Shaped = Rc<Vec<(usize, u32, i32, i32)>>;
 /// Shaped pieces kept; text that changes all the time must not fill the memory.
 const SHAPED: usize = 4096;
+/// How many glyphs are kept. Output with ever new characters would fill the memory otherwise.
+const GLYPHS: usize = 8192;
 
 pub struct Fonts {
     setup: FontSetup,
@@ -57,7 +59,7 @@ pub struct Fonts {
     /// How much of each level of coverage is used.
     curve: Option<Box<[u8; 256]>>,
     shaper: ShapeContext,
-    shaped: HashMap<(u8, String), Shaped>,
+    shaped: [HashMap<String, Shaped>; 4],
     by_id: HashMap<(usize, u16), u32>,
     /// Fonts of `symbols` by name.
     named: HashMap<String, Option<usize>>,
@@ -202,10 +204,20 @@ impl Fonts {
             setup: setup.clone(), px,
             cell_w: (advance * setup.cell_width).round().max(1.0) as usize, cell_h: cell_h as usize, baseline, stroke,
             underline: (place(baseline as f32 + stroke as f32 + 1.0 + setup.underline_position, under), under), strike: (place(baseline as f32 * 0.7 + setup.strike_position, strike), strike),
-            box_stroke: line(setup.box_thickness), curve, shaper: ShapeContext::new(), shaped: HashMap::new(), by_id: HashMap::new(), named: HashMap::new(),
+            box_stroke: line(setup.box_thickness), curve, shaper: ShapeContext::new(), shaped: Default::default(), by_id: HashMap::new(), named: HashMap::new(),
             faces: vec![face], styles: [Some(0), None, None, None], emoji: None,
             ctx: ScaleContext::new(), glyphs: vec![], ascii: [[u32::MAX; 128]; 4], cache: HashMap::new(),
         })
+    }
+
+    /// Starts over when there are too many glyphs. Their numbers are only good until then.
+    fn make_room(&mut self) {
+        if self.glyphs.len() < GLYPHS { return; }
+        self.glyphs.clear();
+        self.cache.clear();
+        self.by_id.clear();
+        self.shaped.iter_mut().for_each(HashMap::clear);
+        self.ascii = [[u32::MAX; 128]; 4];
     }
 
     pub fn get(&mut self, c: char, style: u8, cells: usize) -> Option<&Glyph> {
@@ -214,6 +226,7 @@ impl Fonts {
         let id = if code < 128 { self.ascii[style as usize][code] }
             else { self.cache.get(&key).copied().unwrap_or(u32::MAX) };
         let id = if id != u32::MAX { id } else {
+            self.make_room();
             let g = self.setup.draw_boxes.then(|| boxdraw::draw(c, self.cell_w, self.cell_h, self.baseline, self.box_stroke)).flatten()
                 .or_else(|| self.rasterize(c, style, cells));
             self.glyphs.push(g);
@@ -277,7 +290,8 @@ impl Fonts {
 
     /// Shapes `text`, of which every character is in the font of `style` and takes one cell.
     pub fn shape(&mut self, text: &str, style: u8) -> Option<Shaped> {
-        if let Some(s) = self.shaped.get(&(style, text.to_string())) { return Some(s.clone()); }
+        if let Some(s) = self.shaped[style as usize & 3].get(text) { return Some(s.clone()); }
+        self.make_room();
         let fi = self.style_face(style);
         let face = &self.faces[fi];
         let map = face.font().charmap();
@@ -300,9 +314,10 @@ impl Fonts {
             };
             list.push((cell, id, x.round() as i32, y.round() as i32));
         }
-        if self.shaped.len() >= SHAPED { self.shaped.clear(); }
+        let known = &mut self.shaped[style as usize & 3];
+        if known.len() >= SHAPED { known.clear(); }
         let s = Rc::new(list);
-        self.shaped.insert((style, text.into()), s.clone());
+        known.insert(text.into(), s.clone());
         Some(s)
     }
     pub fn glyph(&self, id: u32) -> Option<&Glyph> { self.glyphs.get(id as usize)?.as_ref() }

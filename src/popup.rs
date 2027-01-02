@@ -9,7 +9,7 @@ pub struct Choice { pub label: String, pub note: String, pub pick: Pick }
 pub struct Mark { pub from: Point, pub to: Point, pub text: String, pub keys: String }
 
 pub enum Popup {
-    Search { query: String, found: bool },
+    Search { query: String, found: bool, pattern: bool, place: String },
     List { title: &'static str, all: Vec<Choice>, query: String, at: usize },
     /// Every mark is chosen by typing its keys.
     Hints { marks: Vec<Mark>, typed: String, what: Hint },
@@ -19,7 +19,7 @@ pub enum Popup {
     /// Runs something once it is answered with yes.
     Ask { text: String, then: Then },
 }
-pub enum Then { Paste(String), Reply(u64, String) }
+pub enum Then { Paste(String), Reply(u64, String), /** Sends keys that were held back to their panes. */ Type(Vec<(u64, Vec<u8>)>), Save(std::path::PathBuf, String) }
 
 /// Short keys for `n` things, all of the same length.
 pub fn letters(n: usize, from: &str) -> Vec<String> {
@@ -82,7 +82,7 @@ impl Sheet<'_> {
         let th = &self.pal.theme;
         let (accent, red) = (th.accent, th.ansi[1]);
         match p {
-            Popup::Search { query, found } => self.line(&format!(" find: {query}▏ {}", if *found { "  Enter: older  Shift+Enter: newer  Esc: close" } else { "  no match" }), if *found { accent } else { red }),
+            Popup::Search { query, found, pattern, place } => self.line(&format!(" find{}: {query}▏ {place} {}", if *pattern { " pattern" } else { "" }, if *found { "  Enter: older  Shift+Enter: newer  Tab: text or pattern  Esc: close" } else { "  no match  Tab: text or pattern" }), if *found { accent } else { red }),
             Popup::Rename(t) => self.line(&format!(" name of this tab: {t}▏   Enter: keep, empty for its own  Esc: cancel"), accent),
             Popup::Unicode(t) => self.line(&format!(" character: U+{t}▏  {}   Enter: type it  Esc: cancel", unicode(t).map_or(String::new(), String::from)), accent),
             Popup::Ask { text, .. } => self.line(&format!(" {text}  y/n"), th.ansi[3]),
