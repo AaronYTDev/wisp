@@ -1,6 +1,6 @@
 # wisp
 
-A lightweight, fast, easily customizable terminal for Linux.
+A lightweight, fast, easily customizable terminal for Linux, which also runs on macOS.
 
 ![An image shown in wisp, with tabs above it](docs/images.png)
 
@@ -28,7 +28,20 @@ GitHub also builds binaries of every change: open the latest run on the
 [Actions page](https://github.com/AaronYTDev/wisp/actions/workflows/build.yml) and download one under
 Artifacts (needs a GitHub login).
 
-To uninstall, delete `~/.local/bin/wisp`, `~/.local/bin/whish`, `~/.config/whish`, `~/.local/share/applications/wisp.desktop` and `~/.config/wisp`.
+### macOS
+
+Download `wisp-macos.pkg` from the [latest release](https://github.com/AaronYTDev/wisp/releases/latest), for macOS 11
+or newer on Apple and Intel processors. It installs `/Applications/wisp.app` and the command `/usr/local/bin/wisp`.
+The package is not signed by Apple, so macOS blocks it the first time: allow it under System Settings, Privacy & Security.
+
+The usual Command keys work (Cmd+C, V, T, W, N, K, F, D, 1 to 9 and comma). `option_as_alt` under `[keyboard]` makes Option
+act as Alt. See-through windows and whish are not available there.
+
+To uninstall, delete those two.
+
+### Uninstalling on Linux
+
+Delete `~/.local/bin/wisp`, `~/.local/bin/whish`, `~/.config/whish`, `~/.local/share/applications/wisp.desktop` and `~/.config/wisp`.
 
 ## Customizing
 
@@ -39,13 +52,18 @@ The theme list previews each theme as you move through it.
 |---|---|
 | ![The settings editor](docs/settings.png) | ![Choosing a theme with a live preview](docs/themes.png) |
 
-The editor changes `~/.config/wisp/config.toml` and keeps your comments. You can also edit that file
+Press `/` in the editor to find a setting by name. The editor changes `~/.config/wisp/config.toml` and keeps your comments. You can also edit that file
 yourself (`e` in the editor opens it): changes apply when you save, and every setting is explained
 there. Mistakes show a message and never stop wisp from starting.
 
 Try a setting without editing anything: `wisp -o theme=nord -o font.size=14 -o window.opacity=0.85`
 
 **Your own theme:** copy a file from `themes/` to `~/.config/wisp/themes/NAME.toml`, edit it, and set `theme = "NAME"`.
+
+**Light and dark:** set `theme_light` and `theme_dark` to follow the desktop as it changes (on Linux this needs `gdbus`
+and a desktop portal).
+
+**Several files:** `include = ["work.toml"]` reads more settings from files beside the config.
 
 **Colors from your wallpaper:** with the [Serpantinum](https://github.com/ilyamiro/serpantinum) desktop
 shell, set `theme = "serpantinum"`. Wisp then uses its Matugen colors, or its preset, in the same way
@@ -186,6 +204,7 @@ selection. Ctrl+click opens a link. Hold Shift to select inside programs that us
 | `src/gfx.rs`, `src/decode.rs` | the graphics protocol; decoding and scaling on other threads |
 | `src/render.rs` | draws only the rows that changed, on the CPU |
 | `src/font.rs`, `src/boxdraw.rs` | glyphs, font fallback, emoji, gapless borders |
+| `src/fontscan.rs` | finds fonts where fontconfig is missing, as on macOS |
 | `src/input.rs` | keys, mouse, paste, link detection |
 | `src/config.rs` | settings, themes, key bindings |
 | `src/tui.rs`, `src/img.rs` | `wisp config`, `wisp shell` and `wisp img` |

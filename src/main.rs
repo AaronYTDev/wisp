@@ -5,6 +5,7 @@ mod config;
 mod decode;
 mod diacritics;
 mod font;
+mod fontscan;
 mod gfx;
 mod img;
 mod input;

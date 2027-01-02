@@ -37,6 +37,9 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{ModifiersState, PhysicalKey};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS, WindowExtMacOS};
+#[cfg(not(target_os = "macos"))]
 use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowId};
 
@@ -44,6 +47,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 enum UserEvent {
     Term(u64, Event), Notice(u64, Notice), ConfigChanged, SerpantinumChanged,
+    /// The desktop is now light or dark: `config::LIGHT` or `config::DARK`.
+    Desktop(u8),
+    FontsChanged,
     /// Actions from `wisp do`, and where the answer goes.
     Remote(Vec<String>, mpsc::Sender<String>),
 }
@@ -122,12 +128,12 @@ impl Pane {
     }
 
     /// Name of the program in the foreground.
-    fn program(&self) -> Option<String> { std::fs::read_to_string(format!("/proc/{}/comm", self.group()?)).ok().map(|n| n.trim().to_string()) }
+    fn program(&self) -> Option<String> { outside::process_name(self.group()?) }
 
     /// The same, unless that is just the shell.
     fn busy(&self) -> Option<String> { if self.settings || self.dead || self.group()? as u32 == self.pid { None } else { self.program() } }
 
-    fn cwd(&self) -> Option<PathBuf> { std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok() }
+    fn cwd(&self) -> Option<PathBuf> { outside::process_dir(self.pid as i32) }
 }
 
 struct Tab {
@@ -168,6 +174,8 @@ struct App {
     clipboard: Option<Clipboard>,
     buffers: HashMap<String, String>,
     socket: Option<PathBuf>,
+    /// Changes between a light and a dark desktop are being watched.
+    following: bool,
     tabs: Vec<Tab>,
     active: usize,
     /// Tabs by when they were used, the latest first.
@@ -221,14 +229,18 @@ struct App {
 }
 
 pub fn run(args: Args) -> Result<(), String> {
+    outside::recall_desktop();
     let (cfg, message) = match Config::load(&args.config, &args.overrides) {
         Ok((c, w)) => (c, w.first().cloned()),
         Err((e, c)) => (c, Some(e)),
     };
+    crate::font::prepare(&cfg.font);
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
     let proxy = event_loop.create_proxy();
     let watch_proxy = proxy.clone();
-    let watcher = args.config.parent().and_then(|dir| {
+    let config = args.config.clone();
+    // Setting this up takes a moment that the window need not wait for.
+    std::thread::spawn(move || config.parent().and_then(|dir| {
         use notify::{RecursiveMode, Watcher};
         let palette = config::serpantinum_palette();
         let colors = palette.parent().map(PathBuf::from);
@@ -242,14 +254,16 @@ pub fn run(args: Args) -> Result<(), String> {
         let _ = w.watch(&dir.join("themes"), RecursiveMode::NonRecursive);
         if let Some(d) = colors { let _ = w.watch(&d, RecursiveMode::NonRecursive); }
         // The file may be a link into a dotfiles folder.
-        if let Ok(real) = args.config.canonicalize() && let Some(d) = real.parent().filter(|d| *d != dir) { let _ = w.watch(d, RecursiveMode::NonRecursive); }
-        Some(w)
-    });
+        if let Ok(real) = config.canonicalize() && let Some(d) = real.parent().filter(|d| *d != dir) { let _ = w.watch(d, RecursiveMode::NonRecursive); }
+        // It watches until wisp ends.
+        std::mem::forget(w);
+        Some(())
+    }));
     let fonts = Fonts::new(&cfg.font, px(cfg.font_size, 1.0))?;
     let now = Instant::now();
     let mut app = App {
-        pal: Palette::new(&cfg), fonts, zoom: 0.0, scale: 1.0,
-        args, cfg, proxy, window: None, surface: None, clipboard: None, buffers: HashMap::new(), socket: None, tabs: vec![], active: 0, recent: vec![], next_id: 1,
+        pal: Palette::new(&cfg, true), fonts, zoom: 0.0, scale: 1.0,
+        args, cfg, proxy, window: None, surface: None, clipboard: None, buffers: HashMap::new(), socket: None, following: false, tabs: vec![], active: 0, recent: vec![], next_id: 1,
         size: (1, 1), old_bar: vec![], back: None, animate_at: None, cursor_was: None, trail: None, dirty: true, full: true, last_frame: None,
         visible: true, focused: true, blink_on: true, blink_at: None, last_key: now, ime_at: (usize::MAX, 0),
         message: message.map(|m| (m, now + Duration::from_secs(10))), reload_at: None, popup: None, last_bell: None,
@@ -260,7 +274,6 @@ pub fn run(args: Args) -> Result<(), String> {
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
     app.remember();
     if let Some(s) = &app.socket { let _ = std::fs::remove_file(s); }
-    drop(watcher);
     result
 }
 
@@ -273,6 +286,11 @@ fn spawn(cmd: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn option_as_alt(cfg: &Config) -> OptionAsAlt {
+    match cfg.option_as_alt.as_str() { "left" => OptionAsAlt::OnlyLeft, "right" => OptionAsAlt::OnlyRight, "both" => OptionAsAlt::Both, _ => OptionAsAlt::None }
+}
+
 /// A command line for a shell, or nothing for the usual shell.
 fn shell_line(s: &str) -> Option<Vec<String>> { (!s.trim().is_empty()).then(|| ["sh", "-c", s].map(String::from).to_vec()) }
 
@@ -280,7 +298,7 @@ impl App {
     // ---- Layout -------------------------------------------------------------------------------
 
     fn scaled(&self, n: usize) -> usize { (n as f32 * self.scale).round() as usize }
-    fn line_h(&self) -> usize { self.fonts.cell_h + 8 }
+    fn line_h(&self) -> usize { self.fonts.cell_h + 2 * self.cfg.tabs.padding }
 
     /// The tab bar's place when there are `tabs` tabs. It has no size while it is hidden.
     fn bar_area(&self, tabs: usize) -> Area {
@@ -317,7 +335,10 @@ impl App {
     fn geometry(&self, a: Area, panes: usize) -> Geo {
         let [t, r, b, l] = self.cfg.padding.map(|p| (p as f32 * self.scale) as usize);
         let top = t + if self.cfg.panes.titles && panes > 1 { self.fonts.cell_h } else { 0 };
-        Geo { x: a.x + l, y: a.y + top, cols: (a.w.saturating_sub(l + r) / self.fonts.cell_w).max(2), rows: (a.h.saturating_sub(top + b) / self.fonts.cell_h).max(1) }
+        let (w, h) = (a.w.saturating_sub(l + r), a.h.saturating_sub(top + b));
+        let (cols, rows) = ((w / self.fonts.cell_w).max(2), (h / self.fonts.cell_h).max(1));
+        let spare = |room: usize, used: usize| if self.cfg.balance_padding { room.saturating_sub(used) / 2 } else { 0 };
+        Geo { x: a.x + l + spare(w, cols * self.fonts.cell_w), y: a.y + top + spare(h, rows * self.fonts.cell_h), cols, rows }
     }
 
     fn arrange(&self, plan: &Plan, ids: &[u64], active: usize, tabs: usize) -> Vec<Option<Area>> {
@@ -382,7 +403,10 @@ impl App {
     fn tab(&self) -> &Tab { &self.tabs[self.active] }
     fn pane(&self) -> &Pane { self.tabs[self.active].pane() }
     fn find_pane(&self, id: u64) -> Option<(usize, usize)> { self.tabs.iter().enumerate().find_map(|(i, t)| t.panes.iter().position(|p| p.id == id).map(|k| (i, k))) }
-    fn cwd(&self) -> Option<PathBuf> { self.tabs.get(self.active)?.pane().cwd() }
+    /// Where a new terminal starts, unless it is told.
+    fn cwd(&self) -> Option<PathBuf> {
+        match self.cfg.directory.as_str() { "current" => self.tabs.get(self.active)?.pane().cwd(), "home" => Some(config::home("~")), d => Some(config::home(d)).filter(|d| d.is_dir()) }
+    }
 
     fn term_config(&self) -> term::Config {
         let shape = match self.cfg.cursor {
@@ -403,6 +427,13 @@ impl App {
     fn start(&mut self, id: u64, run: Option<Vec<String>>, dir: Option<PathBuf>, geo: Geo) -> Result<Pane, String> {
         let command = run.or_else(|| self.cfg.shell_command());
         let mut env = self.cfg.env.clone();
+        // Apps of a Mac start in / and without a language. Its usual way to start a shell hides the shell behind `login`.
+        #[cfg(target_os = "macos")]
+        let (command, dir) = {
+            if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() { env.entry("LC_CTYPE".into()).or_insert("UTF-8".into()); }
+            let lost = std::env::current_dir().is_ok_and(|d| d == std::path::Path::new("/"));
+            (command.or_else(|| Some(vec![std::env::var("SHELL").unwrap_or("/bin/zsh".into()), "-l".into()])), dir.or_else(|| lost.then(|| config::home("~"))))
+        };
         for (k, v) in [("TERM", self.cfg.term.as_str()), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "wisp"), ("TERM_PROGRAM_VERSION", VERSION), ("WISP", VERSION)] {
             env.entry(k.into()).or_insert(v.into());
         }
@@ -677,10 +708,14 @@ impl App {
         if let Some(w) = &self.window {
             if old.decorations != self.cfg.decorations { w.set_decorations(self.cfg.decorations); }
             if old.blur != self.cfg.blur { w.set_blur(self.cfg.blur); }
+            #[cfg(target_os = "macos")]
+            w.set_option_as_alt(option_as_alt(&self.cfg));
         }
         if self.cfg.panes.layouts != old.panes.layouts { for t in &mut self.tabs { if !self.cfg.panes.layouts.contains(&t.plan.layout) { t.plan.layout = self.cfg.panes.layouts[0]; } } }
         if self.cfg.remote { self.listen(); }
-        if (&old.font, old.font_size) != (&self.cfg.font, self.cfg.font_size) { self.reload_fonts(); } else { self.set_steps(); }
+        self.follow_desktop();
+        if announce { crate::font::forget(); }
+        if announce || (&old.font, old.font_size) != (&self.cfg.font, self.cfg.font_size) { self.reload_fonts(); } else { self.set_steps(); }
         self.new_colors();
         self.update_title();
         self.update_pointer();
@@ -689,7 +724,7 @@ impl App {
 
     /// Call after the theme, the opacity or the background picture changed.
     fn new_colors(&mut self) {
-        self.pal = Palette::new(&self.cfg);
+        self.pal = Palette::new(&self.cfg, self.focused);
         self.load_back();
         self.full = true;
         self.dirty = true;
@@ -714,7 +749,12 @@ impl App {
         if let Some(surface) = &mut self.surface && surface.resize(w, h).is_ok() {
             self.size = (s.width as usize, s.height as usize);
             self.load_back();
+            let old = self.tabs.get(self.active).map(|t| t.pane().geo);
             self.relayout();
+            if self.cfg.show_size && let Some(old) = old {
+                let g = self.pane().geo;
+                if (g.cols, g.rows) != (old.cols, old.rows) { self.message = Some((format!("{} × {}", g.cols, g.rows), Instant::now() + Duration::from_millis(800))); }
+            }
         }
     }
 
@@ -727,10 +767,14 @@ impl App {
             let side = app.cfg.tabs.side_width * app.fonts.cell_w;
             let size = if bar.h == 0 { (w, h) } else if app.bar_is_column() { (w + side, h) } else { (w, h + app.line_h()) };
             let size = state.map_or(size, |s| (s.w as usize, s.h as usize));
-            let mut a = Window::default_attributes().with_title("wisp").with_name(&app.cfg.class, "wisp").with_decorations(app.cfg.decorations).with_blur(app.cfg.blur)
+            let mut a = Window::default_attributes().with_title("wisp").with_decorations(app.cfg.decorations).with_blur(app.cfg.blur)
                 .with_inner_size(PhysicalSize::new(size.0 as u32, size.1 as u32))
                 .with_maximized(app.cfg.start == Start::Maximized || state.is_some_and(|s| s.maximized))
                 .with_fullscreen((app.cfg.start == Start::Fullscreen).then_some(Fullscreen::Borderless(None)));
+            #[cfg(not(target_os = "macos"))]
+            { a = a.with_name(&app.cfg.class, "wisp"); }
+            #[cfg(target_os = "macos")]
+            { a = a.with_option_as_alt(option_as_alt(&app.cfg)); }
             if app.cfg.resize_in_steps { a = a.with_resize_increments(PhysicalSize::new(app.fonts.cell_w as u32, app.fonts.cell_h as u32)); }
             if let Some((x, y)) = app.cfg.position.or(state.and_then(|s| s.at)) { a = a.with_position(PhysicalPosition::new(x, y)); }
             a
@@ -750,6 +794,8 @@ impl App {
             self.reload_fonts();
             if let Some(s) = attrs(self).inner_size.filter(|_| state.is_none()) { let _ = window.request_inner_size(s); }
         }
+        if let Some(t) = window.theme() { self.desktop(if t == winit::window::Theme::Light { config::LIGHT } else { config::DARK }); }
+        self.follow_desktop();
         self.resize(window.inner_size());
         if self.cfg.remote { self.listen(); }
         let (command, dir) = (self.args.command.clone(), self.args.directory.clone());
@@ -759,6 +805,9 @@ impl App {
         }
         if self.tabs.is_empty() { self.new_tab(command, dir)?; }
         self.hook("start", &[]);
+        let proxy = self.proxy.clone();
+        // Late enough to leave the processor to the shell and its first prompt.
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(2)); if crate::font::verify() { let _ = proxy.send_event(UserEvent::FontsChanged); } });
         Ok(())
     }
 
@@ -821,7 +870,7 @@ impl App {
         self.last_bell = Some(now);
         if !self.cfg.ring.sound.is_empty() {
             let file = config::home(&self.cfg.ring.sound);
-            let _ = spawn(Command::new("sh").args(["-c", "pw-play \"$1\" || paplay \"$1\" || aplay -q \"$1\"", "sh"]).arg(file));
+            let _ = spawn(Command::new("sh").args(["-c", "pw-play \"$1\" || paplay \"$1\" || aplay -q \"$1\" || afplay \"$1\"", "sh"]).arg(file));
         }
         if !self.cfg.ring.command.is_empty() { let _ = spawn(Command::new("sh").arg("-c").arg(&self.cfg.ring.command)); }
         self.hook("bell", &[]);
@@ -875,6 +924,8 @@ impl ApplicationHandler<UserEvent> for App {
             // Editors save in several steps; wait for them to finish.
             UserEvent::ConfigChanged => self.reload_at = Some(Instant::now() + Duration::from_millis(60)),
             UserEvent::SerpantinumChanged => if self.cfg.theme_name == config::SERPANTINUM { self.reload_at = Some(Instant::now() + Duration::from_millis(60)); },
+            UserEvent::FontsChanged => self.reload_fonts(),
+            UserEvent::Desktop(d) => self.desktop(d),
             UserEvent::Remote(actions, reply) => { let r = self.remote(&actions, el); let _ = reply.send(r); }
         }
     }
@@ -885,10 +936,12 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => self.ask_exit(el),
             WindowEvent::Resized(s) => self.resize(s),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => { self.scale = scale_factor as f32; self.reload_fonts(); }
+            WindowEvent::ThemeChanged(t) => self.desktop(if t == winit::window::Theme::Light { config::LIGHT } else { config::DARK }),
             WindowEvent::RedrawRequested => { self.full = true; self.dirty = true; }
             WindowEvent::Occluded(o) => { self.visible = !o; self.full = true; self.dirty = true; }
             WindowEvent::Focused(f) => {
                 self.focused = f;
+                if self.cfg.unfocused_opacity != 1.0 { self.new_colors(); }
                 self.swallowed.clear();
                 self.typed.clear();
                 self.blink_on = true;

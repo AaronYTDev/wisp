@@ -24,7 +24,67 @@ fn parse_state(s: &str) -> Option<State> {
 pub(super) fn remembered() -> Option<State> { parse_state(&std::fs::read_to_string(state_file()?).ok()?) }
 
 /// A folder only this user can read.
-fn private_dir() -> Option<PathBuf> { std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()) }
+fn private_dir() -> Option<PathBuf> { std::env::var_os(if cfg!(target_os = "macos") { "TMPDIR" } else { "XDG_RUNTIME_DIR" }).map(PathBuf::from).filter(|p| p.is_dir()) }
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn process_name(pid: i32) -> Option<String> { std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().map(|n| n.trim().to_string()) }
+#[cfg(not(target_os = "macos"))]
+pub(super) fn process_dir(pid: i32) -> Option<PathBuf> { std::fs::read_link(format!("/proc/{pid}/cwd")).ok() }
+
+#[cfg(target_os = "macos")]
+pub(super) fn process_name(pid: i32) -> Option<String> {
+    let mut name = [0u8; 256];
+    // SAFETY: the system writes at most as many bytes as it is told there are.
+    let n = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&name[..n as usize]).into_owned())
+}
+#[cfg(target_os = "macos")]
+pub(super) fn process_dir(pid: i32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: the structure is plain data, and its size is passed along.
+    let (n, info) = unsafe {
+        let mut info: libc::proc_vnodepathinfo = std::mem::zeroed();
+        let size = size_of_val(&info) as i32;
+        (libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut info).cast(), size) == size, info)
+    };
+    let path: Vec<u8> = info.pvi_cdir.vip_path.as_flattened().iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+    (n && !path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&path)))
+}
+
+// ---- Light and dark desktops ------------------------------------------------------------------
+
+fn desktop_file() -> Option<PathBuf> { Some(state_file()?.with_file_name("desktop")) }
+
+/// Starts with what the desktop was last time, so that the first frame has the right colors.
+pub(super) fn recall_desktop() {
+    let was = desktop_file().and_then(|f| std::fs::read_to_string(f).ok());
+    config::DESKTOP.store(match was.as_deref() { Some("light") => config::LIGHT, Some("dark") => config::DARK, _ => 0 }, Ordering::Relaxed);
+}
+
+const PORTAL: [&str; 5] = ["--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop"];
+
+/// Finds the color scheme in an answer of the desktop portal: 1 is dark, anything else light.
+fn read_scheme(line: &str) -> Option<u8> {
+    let n = line.rsplit("uint32 ").next().filter(|_| line.contains("uint32 "))?;
+    Some(if n.trim_start().starts_with('1') { config::DARK } else { config::LIGHT })
+}
+
+/// Reports changes until wisp ends.
+fn watch_desktop(proxy: &EventLoopProxy<UserEvent>) -> Option<()> {
+    let mut cmd = Command::new("gdbus");
+    cmd.arg("monitor").args(PORTAL).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl may be called between fork and exec. This thread, which the signal is tied to, lives as long as wisp.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut cmd, || { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM); Ok(()) }); }
+    let mut child = cmd.spawn().ok()?;
+    let now = Command::new("gdbus").arg("call").args(PORTAL).args(["--method", "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme"]).stderr(Stdio::null()).output().ok();
+    if let Some(d) = now.and_then(|o| read_scheme(&String::from_utf8_lossy(&o.stdout))) { let _ = proxy.send_event(UserEvent::Desktop(d)); }
+    for line in std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take()?)).map_while(Result::ok) {
+        if line.contains("SettingChanged") && line.contains("'color-scheme'") && let Some(d) = read_scheme(&line) { let _ = proxy.send_event(UserEvent::Desktop(d)); }
+    }
+    let _ = child.wait();
+    Some(())
+}
 
 /// A pane of a session file, and how it is split off the one before.
 struct Part { run: Option<Vec<String>>, dir: Option<PathBuf>, split: Option<config::Dir> }
@@ -55,6 +115,24 @@ fn read_session(text: &str) -> Result<Vec<Plan>, String> {
 }
 
 impl App {
+    /// Starts watching the desktop if a theme depends on it. Macs report changes by themselves.
+    pub(super) fn follow_desktop(&mut self) {
+        if self.following || cfg!(target_os = "macos") || (self.cfg.theme_light.is_empty() && self.cfg.theme_dark.is_empty()) { return; }
+        self.following = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || watch_desktop(&proxy));
+    }
+
+    /// The desktop turned light or dark.
+    pub(super) fn desktop(&mut self, now: u8) {
+        if config::DESKTOP.swap(now, Ordering::Relaxed) == now || (self.cfg.theme_light.is_empty() && self.cfg.theme_dark.is_empty()) { return; }
+        if let Some(f) = desktop_file() {
+            if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+            let _ = std::fs::write(f, if now == config::LIGHT { "light" } else { "dark" });
+        }
+        self.reload(false);
+    }
+
     /// Runs the user's command for an event.
     pub(super) fn hook(&self, name: &str, more: &[(&str, String)]) {
         let Some(c) = self.cfg.hooks.get(name) else { return };
@@ -64,6 +142,11 @@ impl App {
     pub(super) fn notify(&mut self, title: &str, body: &str) {
         if !self.cfg.notifications { return; }
         let clean = |s: &str| s.chars().filter(|c| !c.is_control()).take(500).collect::<String>();
+        if cfg!(target_os = "macos") {
+            let script = ["on run argv", "display notification (item 2 of argv) with title (item 1 of argv)", "end run"];
+            let _ = spawn(Command::new("osascript").args(script.iter().flat_map(|l| ["-e", l])).args([clean(title), clean(body)]));
+            return;
+        }
         // Desktops read the body as markup.
         let body = clean(body).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         if spawn(Command::new("notify-send").args(["-a", "wisp", "--", &clean(title), &body])).is_err() { self.say(format!("{} {}", clean(title), body)); }
@@ -178,6 +261,19 @@ pub fn ask(actions: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn color_schemes_are_read() {
+        assert_eq!(read_scheme("(<<uint32 1>>,)"), Some(config::DARK));
+        assert_eq!(read_scheme("/x: org.freedesktop.portal.Settings.SettingChanged ('org.freedesktop.appearance', 'color-scheme', <uint32 2>)"), Some(config::LIGHT));
+        assert_eq!(read_scheme("(<<uint32 0>>,)"), Some(config::LIGHT));
+        assert_eq!(read_scheme("Error: none"), None);
+    }
+    #[test]
+    fn processes_are_looked_up() {
+        let me = std::process::id() as i32;
+        assert_eq!(process_dir(me).map(|d| d.canonicalize().unwrap()), Some(std::env::current_dir().unwrap().canonicalize().unwrap()));
+        assert!(process_name(me).is_some_and(|n| n.starts_with("wisp")));
+    }
     #[test]
     fn sessions_and_states_are_read() {
         let s = read_session("[[tab]]\ntitle = 'a'\nlayout = 'tall'\nrun = 'top'\n[[tab.pane]]\nsplit = 'down'\nrun = ['ls', '-l']\n[[tab]]\n[[tab]]\n[[tab.pane]]\ndir = '/tmp'\n[[tab.pane]]\n").unwrap_or_else(|e| panic!("{e}"));

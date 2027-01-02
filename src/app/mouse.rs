@@ -279,7 +279,7 @@ impl App {
         let mode = *p.term.lock().mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !self.mods.shift_key() {
             for _ in 0..notches { self.report(i, if up { 64 } else { 65 }, false, true); }
-        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !self.mods.shift_key() {
+        } else if self.cfg.wheel_in_programs && mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !self.mods.shift_key() {
             let key: &[u8] = match (up, mode.contains(TermMode::APP_CURSOR)) {
                 (true, true) => b"\x1bOA", (true, false) => b"\x1b[A", (false, true) => b"\x1bOB", (false, false) => b"\x1b[B",
             };
@@ -321,7 +321,8 @@ impl App {
 
     /// Opens a link with the program for links.
     pub(super) fn open(&mut self, url: &str) {
-        let c = self.cfg.mouse.open_with.clone();
+        let mut c = self.cfg.mouse.open_with.clone();
+        if cfg!(target_os = "macos") && c[0] == "xdg-open" { c[0] = "open".into(); }
         if let Err(e) = spawn(Command::new(&c[0]).args(&c[1..]).arg(url)) { self.say(format!("{}: {e}", c[0])); }
     }
 }

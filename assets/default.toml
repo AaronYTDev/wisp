@@ -4,11 +4,19 @@
 # A mistake here never stops wisp from starting: it shows a message instead.
 
 # Built in: wisp, catppuccin-mocha, catppuccin-latte, gruvbox-dark, nord,
-#           dracula, tokyo-night, solarized-dark, rose-pine
+#           dracula, tokyo-night, tokyo-night-storm, solarized-dark, solarized-light, rose-pine,
+#           rose-pine-moon, rose-pine-dawn, catppuccin-macchiato, catppuccin-frappe, gruvbox-light,
+#           everforest-dark, kanagawa, one-dark, monokai, github-dark, github-light, ayu-dark
 # "serpantinum" follows the wallpaper colors of the Serpantinum desktop shell as they change.
 # Your own: put NAME.toml in the themes/ folder beside this file, then use its name.
 # Ctrl+Shift+Y previews the next theme.
 theme = "wisp"
+# Used instead while the desktop is set to light or dark. "" always uses the theme above.
+theme_light = ""
+theme_dark = ""
+
+# More files with settings, beside this one or with a full path. What is set here comes before them.
+include = []
 
 # Program for new tabs: "whish" (made for wisp; your login shell if it is not installed),
 # "login" for your login shell, or any other, e.g. "fish" or ["bash", "-l"].
@@ -40,13 +48,18 @@ undercurl = "thin"         # "thin", "thick", "thin-dense" or "thick-dense"
 strike_position = 0.0
 strike_thickness = 1.0
 box_thickness = 1.0        # lines that programs draw boxes with
+draw_boxes = true          # false takes these lines and blocks from the font
+fake_styles = true         # make bold and italic for fonts that have none
 
 [window]
 columns = 100
 rows = 30
 padding = 8                # pixels around the text; also [top, right, bottom, left]
 opacity = 1.0              # 0.0 to 1.0; only the background becomes see-through
-transparent = []           # background colors of programs that become see-through too
+unfocused_opacity = 1.0    # times the opacity while another window is used
+opacity_everywhere = false # background colors of programs become see-through too
+transparent = []           # only these background colors of programs, e.g. ["#1e1e2e"]
+balance_padding = false    # share the room left over between all sides
 blur = false               # blur what is behind, where the desktop can do that
 decorations = true         # false hides the title bar
 title = "{title}"          # also {index} {program} {dir} {layout} {panes}
@@ -54,6 +67,8 @@ class = "wisp"             # the name desktops know new windows by
 start = "normal"           # "maximized", "fullscreen", or "remember" the last size and place
 position = []              # where new windows open, e.g. [100, 50]
 resize_in_steps = false    # whole lines and columns only
+show_size = false          # show columns and rows while resizing
+directory = "current"      # where new terminals start: "current", "home" or a folder
 session = ""               # a file with tabs and panes to open at the start; see the README
 tab_bar = "auto"           # "auto" (only with 2+ tabs), "always" or "never"
 tab_buttons = true         # x on every tab closes it, + opens a new one
@@ -76,6 +91,8 @@ thickness = 1.0            # of the beam and the underline
 blink = false
 blink_interval = 530       # milliseconds
 blink_stop = 0.0           # seconds without a key after which it stops; 0 is never
+opacity = 1.0              # below 1.0 the text shows through
+invert = false             # swap the colors of the text instead of using the cursor color
 trail = 0                  # milliseconds a trail follows a jump of the cursor; 0 is off
 trail_from = 2             # cells it has to jump for that
 
@@ -84,6 +101,8 @@ history = 10000            # lines kept per pane
 wheel_lines = 3            # lines per wheel notch
 touch_speed = 1.0          # touchpads
 on_output = false          # new output scrolls back down
+on_key = true              # so does typing
+in_programs = true         # the wheel sends arrow keys to programs such as less
 pager = ["less", "-R", "+G"]  # shows the history for Ctrl+Shift+H
 
 [scrollbar]
@@ -109,6 +128,7 @@ bell = "!"                 # stands for {bell} if it rang in a tab
 activity = ""              # stands for {activity} if something was printed in a tab
 max_width = 28
 side_width = 20            # of a bar on the left or right
+padding = 4                # pixels above and below the text of the bar
 margin = 0                 # free characters at both ends of the bar
 min_tabs = 2               # from how many tabs on "auto" shows the bar
 active_bold = false
@@ -159,6 +179,8 @@ command = ""               # a command to run
 
 [behavior]
 copy_on_select = false     # also copy selections to the main clipboard
+copy_clears = false        # copying ends the selection
+typing_clears = true       # so does typing
 confirm_close = true       # ask before closing a tab where a program is running
 confirm_paste = false      # ask before pasting several lines or control characters
 paste_trim = false         # leave out spaces and line breaks at the end
@@ -204,6 +226,7 @@ memory = 320               # megabytes of image data kept per screen
 default_keys = true        # false leaves only the keys below
 mod = "ctrl+shift"         # what "mod" stands for, as in "mod+g"
 sequence_timeout = 0.0     # seconds to wait for the next key of a sequence; 0 is forever
+option_as_alt = "none"     # macOS: "left", "right" or "both" Option keys act as Alt
 remap = {}                 # modifiers that act as others, e.g. { super = "ctrl" }
 
 # Names for actions of your own. A list runs several.

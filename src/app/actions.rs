@@ -11,6 +11,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::RegexIter;
 use alacritty_terminal::vte::ansi::{ClearMode, Handler};
+#[cfg(not(target_os = "macos"))]
 use arboard::{GetExtLinux, LinuxClipboardKind, SetExtLinux};
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
@@ -25,14 +26,19 @@ impl App {
     }
 
     pub(super) fn set_clipboard(&mut self, text: String, primary: bool) {
-        let kind = if primary { LinuxClipboardKind::Primary } else { LinuxClipboardKind::Clipboard };
         if text.is_empty() { return; }
-        if let Some(c) = self.clipboard() { let _ = c.set().clipboard(kind).text(text); }
+        // A Mac has one clipboard, so wisp keeps the selection to itself there.
+        #[cfg(target_os = "macos")]
+        if primary { self.buffers.insert("\0primary".into(), text); } else if let Some(c) = self.clipboard() { let _ = c.set_text(text); }
+        #[cfg(not(target_os = "macos"))]
+        if let Some(c) = self.clipboard() { let _ = c.set().clipboard(if primary { LinuxClipboardKind::Primary } else { LinuxClipboardKind::Clipboard }).text(text); }
     }
 
     pub(super) fn get_clipboard(&mut self, primary: bool) -> Option<String> {
-        let kind = if primary { LinuxClipboardKind::Primary } else { LinuxClipboardKind::Clipboard };
-        self.clipboard().and_then(|c| c.get().clipboard(kind).text().ok())
+        #[cfg(target_os = "macos")]
+        return if primary { self.buffers.get("\0primary").cloned() } else { self.clipboard()?.get_text().ok() };
+        #[cfg(not(target_os = "macos"))]
+        self.clipboard()?.get().clipboard(if primary { LinuxClipboardKind::Primary } else { LinuxClipboardKind::Clipboard }).text().ok()
     }
 
     /// The selected text, if there is any.
@@ -75,7 +81,10 @@ impl App {
         match a {
             Action::None | Action::Pass => {}
             Action::Many(all) => for a in all { self.act(a, el); },
-            Action::Copy => if let Some(t) = self.selected() { self.set_clipboard(t, false); },
+            Action::Copy => if let Some(t) = self.selected() {
+                self.set_clipboard(t, false);
+                if self.cfg.copy_clears { self.pane().term.lock().selection = None; self.dirty = true; }
+            },
             Action::CopyOrInterrupt => match self.selected() {
                 Some(t) => { self.set_clipboard(t, false); self.pane().term.lock().selection = None; self.dirty = true; }
                 None => self.type_bytes(vec![3]),
@@ -515,7 +524,7 @@ impl App {
 
     fn after_typing(&mut self) {
         let mut term = self.pane().term.lock();
-        let (scrolled, selected) = (term.grid().display_offset() != 0, term.selection.take().is_some());
+        let (scrolled, selected) = (self.cfg.scroll_on_key && term.grid().display_offset() != 0, self.cfg.typing_clears && term.selection.take().is_some());
         if scrolled { term.scroll_display(Scroll::Bottom); }
         drop(term);
         if scrolled || selected || !self.blink_on { self.dirty = true; }

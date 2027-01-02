@@ -2,6 +2,7 @@
 //! and falls back to its default, so a typo can never lock you out.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use toml::{Table, Value};
 use winit::keyboard::{ModifiersState, NamedKey};
 
@@ -13,10 +14,17 @@ macro_rules! themes { ($($n:literal),* $(,)?) => {
 const BUILTIN: &[(&str, &str)] = themes![
     "wisp", "catppuccin-mocha", "catppuccin-latte", "gruvbox-dark", "nord",
     "dracula", "tokyo-night", "solarized-dark", "rose-pine",
+    "catppuccin-macchiato", "catppuccin-frappe", "gruvbox-light", "solarized-light", "everforest-dark", "kanagawa", "one-dark",
+    "monokai", "github-dark", "github-light", "ayu-dark", "tokyo-night-storm", "rose-pine-moon", "rose-pine-dawn",
 ];
 /// Follows the colors of the Serpantinum desktop shell, which makes them from the wallpaper with Matugen.
 pub const SERPANTINUM: &str = "serpantinum";
 pub const NAMES: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+
+/// Whether the desktop is light or dark, or 0 while that is not known.
+pub static DESKTOP: AtomicU8 = AtomicU8::new(0);
+pub const LIGHT: u8 = 1;
+pub const DARK: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Theme {
@@ -84,6 +92,8 @@ pub struct FontSetup {
     pub symbols: Vec<(u32, u32, String)>, pub wide_symbols: bool, pub ligatures: Ligatures, pub features: Vec<(String, u16)>,
     pub underline_position: f32, pub underline_thickness: f32, pub strike_position: f32, pub strike_thickness: f32, pub box_thickness: f32,
     pub undercurl: String, pub underline_gaps: bool, pub gamma: f32, pub contrast: f32,
+    /// Draw borders and blocks without the font, and make bold and italic for fonts that have none.
+    pub draw_boxes: bool, pub fake_styles: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +106,8 @@ pub struct Background { pub image: String, pub fit: Fit, pub tint: f32, pub logo
 pub struct Tabs {
     pub edge: Edge, pub style: TabStyle, pub align: Align, pub after_close: AfterClose, pub title: String, pub active_title: String, pub separator: String, pub max_width: usize, pub min_tabs: usize,
     pub side_width: usize, pub active_bold: bool, pub active_italic: bool, pub bold: bool, pub italic: bool, pub bell: String, pub activity: String, pub new_at_end: bool, pub margin: usize,
+    /// Pixels above and below the text.
+    pub padding: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +157,9 @@ pub enum Button { Left, Middle, Right, Back, Forward, WheelUp, WheelDown }
 #[derive(Clone, Debug)]
 pub struct Config {
     pub theme_name: String,
+    /// Themes used instead while the desktop is light or dark; empty uses `theme`.
+    pub theme_light: String,
+    pub theme_dark: String,
     pub theme: Theme,
     pub shell: Option<Vec<String>>,
     pub font: FontSetup,
@@ -172,6 +187,16 @@ pub struct Config {
     pub mouse: Mouse,
     pub ring: Bell,
     pub opacity: f32,
+    /// Times the opacity while the window is not focused.
+    pub unfocused_opacity: f32,
+    /// Background colors of programs are as see-through as the window.
+    pub opacity_everywhere: bool,
+    /// Room that is left over goes on all sides of the text.
+    pub balance_padding: bool,
+    /// Show the number of columns and rows while the window changes its size.
+    pub show_size: bool,
+    /// Where new terminals start: "current", "home" or a folder.
+    pub directory: String,
     pub decorations: bool,
     pub tab_bar: TabBar,
     pub max_fps: u32,
@@ -182,6 +207,9 @@ pub struct Config {
     pub blink_stop: f32,
     pub unfocused: Unfocused,
     pub cursor_thickness: f32,
+    pub cursor_opacity: f32,
+    /// The cursor swaps the colors of the text under it.
+    pub cursor_invert: bool,
     /// Milliseconds the trail of the cursor lasts, 0 for none.
     pub trail: usize,
     pub trail_from: usize,
@@ -191,6 +219,13 @@ pub struct Config {
     /// Shows the history, which it gets as its input.
     pub pager: Vec<String>,
     pub scroll_on_output: bool,
+    pub scroll_on_key: bool,
+    /// The wheel sends arrow keys to programs such as `less`.
+    pub wheel_in_programs: bool,
+    pub copy_clears: bool,
+    pub typing_clears: bool,
+    /// What the Option key of a Mac does: "none", "left", "right" or "both" act as Alt.
+    pub option_as_alt: String,
     pub copy_on_select: bool,
     pub confirm_close: bool,
     pub confirm_paste: bool,
@@ -589,6 +624,33 @@ pub const DEFAULT_KEYS: &[(&str, &str)] = &[
     ("ctrl+shift+l", "next_layout"), ("ctrl+shift+z", "zoom_pane"), ("ctrl+shift+p", "palette"), ("ctrl+shift+e", "hint_open"), ("ctrl+shift+u", "unicode"),
     ("ctrl+shift+h", "show_history"), ("ctrl+shift+g", "show_output"), ("ctrl+shift+,", "prompt_up"), ("ctrl+shift+.", "prompt_down"),
     ("ctrl+shift+y", "next_theme"), ("ctrl+,", "edit_config"), ("ctrl+shift+r", "reload_config"),
+    #[cfg(target_os = "macos")] ("super+c", "copy"),
+    #[cfg(target_os = "macos")] ("super+v", "paste"),
+    #[cfg(target_os = "macos")] ("super+t", "new_tab"),
+    #[cfg(target_os = "macos")] ("super+w", "close_pane"),
+    #[cfg(target_os = "macos")] ("super+n", "new_window"),
+    #[cfg(target_os = "macos")] ("super+k", "clear"),
+    #[cfg(target_os = "macos")] ("super+f", "search"),
+    #[cfg(target_os = "macos")] ("super+,", "edit_config"),
+    #[cfg(target_os = "macos")] ("super+a", "select_all"),
+    #[cfg(target_os = "macos")] ("super+=", "zoom_in"),
+    #[cfg(target_os = "macos")] ("super++", "zoom_in"),
+    #[cfg(target_os = "macos")] ("super+-", "zoom_out"),
+    #[cfg(target_os = "macos")] ("super+0", "zoom_reset"),
+    #[cfg(target_os = "macos")] ("super+d", "split_right"),
+    #[cfg(target_os = "macos")] ("super+shift+d", "split_down"),
+    #[cfg(target_os = "macos")] ("super+]", "next_pane"),
+    #[cfg(target_os = "macos")] ("super+[", "prev_pane"),
+    #[cfg(target_os = "macos")] ("super+enter", "fullscreen"),
+    #[cfg(target_os = "macos")] ("super+1", "tab:1"),
+    #[cfg(target_os = "macos")] ("super+2", "tab:2"),
+    #[cfg(target_os = "macos")] ("super+3", "tab:3"),
+    #[cfg(target_os = "macos")] ("super+4", "tab:4"),
+    #[cfg(target_os = "macos")] ("super+5", "tab:5"),
+    #[cfg(target_os = "macos")] ("super+6", "tab:6"),
+    #[cfg(target_os = "macos")] ("super+7", "tab:7"),
+    #[cfg(target_os = "macos")] ("super+8", "tab:8"),
+    #[cfg(target_os = "macos")] ("super+9", "tab:9"),
 ];
 
 fn merge(into: &mut Table, from: Table) {
@@ -598,6 +660,24 @@ fn merge(into: &mut Table, from: Table) {
             (_, v) => { into.insert(k, v); }
         }
     }
+}
+
+/// Reads the files named by `include`. What the config itself says comes before them, and later files before earlier ones.
+fn include(root: &mut Table, config: &Path, warn: &mut Vec<String>) {
+    let names = match root.remove("include") {
+        None => return,
+        Some(v) => v.as_str().map(|s| vec![s.to_string()]).or_else(|| strings(&v)).unwrap_or_else(|| { warn.push("include: expected a list of files".into()); vec![] }),
+    };
+    let mut all = Table::new();
+    for n in names.iter().filter(|n| !n.is_empty()) {
+        match std::fs::read_to_string(beside(n, config)).map_err(|e| e.to_string()).and_then(|t| t.parse::<Table>().map_err(|e| e.message().replace('\n', " "))) {
+            Ok(mut t) => { if t.remove("include").is_some() { warn.push(format!("include {n}: an included file can't include others")); } merge(&mut all, t); }
+            Err(e) => warn.push(format!("include {n}: {e}")),
+        }
+    }
+    if all.is_empty() { return; }
+    merge(&mut all, std::mem::take(root));
+    *root = all;
 }
 
 impl Config {
@@ -623,6 +703,7 @@ impl Config {
             }
         };
         let mut warn = vec![];
+        include(&mut root, path, &mut warn);
         for o in overrides {
             // Bare words are accepted as strings: -o theme=nord
             let quoted = o.split_once('=').map(|(k, v)| format!("{k}={v:?}")).unwrap_or_default();
@@ -637,27 +718,27 @@ impl Config {
 
     fn from_table(mut root: Table, path: &Path, warn: &mut Vec<String>) -> Config {
         let mut c = Config {
-            theme_name: "wisp".into(), theme: load_theme("wisp", Path::new(""), &mut vec![]), shell: None,
+            theme_name: "wisp".into(), theme_light: String::new(), theme_dark: String::new(), theme: load_theme("wisp", Path::new(""), &mut vec![]), shell: None,
             font: FontSetup { family: "monospace".into(), bold: String::new(), italic: String::new(), bold_italic: String::new(), line_height: 1.0, cell_width: 1.0, baseline: 0.0,
                 symbols: vec![], wide_symbols: false, ligatures: Ligatures::Off, features: vec![], underline_position: 0.0, underline_thickness: 1.0, strike_position: 0.0, strike_thickness: 1.0,
-                box_thickness: 1.0, undercurl: "thin".into(), underline_gaps: false, gamma: 1.0, contrast: 0.0 },
+                box_thickness: 1.0, undercurl: "thin".into(), underline_gaps: false, gamma: 1.0, contrast: 0.0, draw_boxes: true, fake_styles: true },
             font_size: 11.0, min_contrast: 1.0, dim: 0.33, bold_is_bright: false,
             blur: false, start: Start::Normal, position: None, resize_in_steps: false, title: "{title}".into(), class: "wisp".into(), transparent: vec![],
             back: Background { image: String::new(), fit: Fit::Cover, tint: 0.0, logo: String::new(), logo_position: "bottom-right".into(), logo_opacity: 0.5, logo_size: 0.0 },
             tabs: Tabs { edge: Edge::Top, style: TabStyle::Flat, align: Align::Left, after_close: AfterClose::Near, title: "{bell}{activity}{progress}{index} {title}".into(), active_title: String::new(), separator: "│".into(),
-                max_width: 28, min_tabs: 2, side_width: 20, active_bold: false, active_italic: false, bold: false, italic: false, bell: "!".into(), activity: String::new(), new_at_end: false, margin: 0 },
+                max_width: 28, min_tabs: 2, side_width: 20, active_bold: false, active_italic: false, bold: false, italic: false, bell: "!".into(), activity: String::new(), new_at_end: false, margin: 0, padding: 4 },
             panes: Panes { layouts: LAYOUTS.iter().map(|l| l.1).collect(), borders: Borders::Between, border_width: 1, gap: 0, dim: 0.0, place: NewPlace::After, main_size: 0.5, main_count: 1,
                 mirrored: false, step: 0.05, titles: false, title: "{index} {title}".into(), letters: "asdfghjklqwertyuiopzxcvbnm1234567890".into(), focus_follows_mouse: false },
             scrollbar: Scrollbar { show: When::Scrolled, click: true, width: 5, hover_width: 9, gap: 1, radius: 3, min_length: 24, opacity: 0.5, track_opacity: 0.0 },
             mouse: Mouse { hide_after: 0.0, hide_typing: false, links: true, link_style: "single".into(), link_always: false, open_with: vec!["xdg-open".into()], prefixes: ["https://", "http://", "mailto:"].map(String::from).to_vec(), not_in_links: String::new(),
                 word_characters: String::new(), click_interval: 400, pointer: "text".into(), pointer_grabbed: "text".into(), trim: false, drag_start: 0 },
             ring: Bell { urgent: true, sound: String::new(), flash: 0.0, command: String::new() },
-            blink_interval: 530, blink_stop: 0.0, unfocused: Unfocused::Hollow, cursor_thickness: 1.0, trail: 0, trail_from: 2, touch_speed: 1.0,
-            pager: ["less", "-R", "+G"].map(String::from).to_vec(), scroll_on_output: false,
+            blink_interval: 530, blink_stop: 0.0, unfocused: Unfocused::Hollow, cursor_thickness: 1.0, cursor_opacity: 1.0, cursor_invert: false, trail: 0, trail_from: 2, touch_speed: 1.0,
+            pager: ["less", "-R", "+G"].map(String::from).to_vec(), scroll_on_output: false, scroll_on_key: true, wheel_in_programs: true, copy_clears: false, typing_clears: true, option_as_alt: "none".into(),
             confirm_paste: false, paste_trim: false, clipboard_read: Access::Deny, clipboard_write: true, notifications: true, notify_after: 0, hold: false, term: "xterm-256color".into(), editor: String::new(),
             session: String::new(), remote: false, hooks: HashMap::new(),
             actions: HashMap::new(), sequences: vec![], sequence_timeout: 0.0, modes: HashMap::new(), remap: vec![], mouse_keys: HashMap::new(),
-            columns: 100, rows: 30, padding: [8; 4], opacity: 1.0, decorations: true, tab_bar: TabBar::Auto, max_fps: 120,
+            columns: 100, rows: 30, padding: [8; 4], opacity: 1.0, unfocused_opacity: 1.0, opacity_everywhere: false, balance_padding: false, show_size: false, directory: "current".into(), decorations: true, tab_bar: TabBar::Auto, max_fps: 120,
             cursor: CursorStyle::Block, blink: false, history: 10000, wheel_lines: 3.0,
             copy_on_select: false, confirm_close: true, images: true, image_memory: 320, tab_buttons: true, env: HashMap::new(), keys: HashMap::new(),
         };
@@ -688,6 +769,8 @@ s.get("undercurl", "\"thin\", \"thick\", \"thin-dense\" or \"thick-dense\"", &mu
         s.bool("underline_gaps", &mut f.underline_gaps);
         s.num("gamma", 0.3, 3.0, &mut f.gamma);
         s.num("contrast", 0.0, 1.0, &mut f.contrast);
+        s.bool("draw_boxes", &mut f.draw_boxes);
+        s.bool("fake_styles", &mut f.fake_styles);
         s.num("min_contrast", 1.0, 21.0, &mut c.min_contrast);
         s.num("dim", 0.0, 1.0, &mut c.dim);
         s.bool("bold_is_bright", &mut c.bold_is_bright);
@@ -711,6 +794,11 @@ s.get("undercurl", "\"thin\", \"thick\", \"thin-dense\" or \"thick-dense\"", &mu
         s.text("class", &mut c.class);
         s.get("transparent", "a list of colors", &mut c.transparent, |v| strings(v)?.iter().map(|s| parse_color(s)).collect());
         s.num("opacity", 0.0, 1.0, &mut c.opacity);
+        s.num("unfocused_opacity", 0.0, 1.0, &mut c.unfocused_opacity);
+        s.bool("opacity_everywhere", &mut c.opacity_everywhere);
+        s.bool("balance_padding", &mut c.balance_padding);
+        s.bool("show_size", &mut c.show_size);
+        s.get("directory", "\"current\", \"home\" or a folder", &mut c.directory, |v| v.as_str().filter(|d| !d.trim().is_empty()).map(String::from));
         s.bool("decorations", &mut c.decorations);
         s.choice("tab_bar", &[("auto", TabBar::Auto), ("always", TabBar::Always), ("never", TabBar::Never)], &mut c.tab_bar);
         s.bool("tab_buttons", &mut c.tab_buttons);
@@ -727,6 +815,8 @@ s.get("undercurl", "\"thin\", \"thick\", \"thin-dense\" or \"thick-dense\"", &mu
         s.num("blink_stop", 0.0, 86400.0, &mut c.blink_stop);
         s.choice("unfocused", &[("hollow", Unfocused::Hollow), ("same", Unfocused::Same), ("block", Unfocused::Block), ("beam", Unfocused::Beam), ("underline", Unfocused::Underline), ("none", Unfocused::None)], &mut c.unfocused);
         s.num("thickness", 0.5, 10.0, &mut c.cursor_thickness);
+        s.num("opacity", 0.0, 1.0, &mut c.cursor_opacity);
+        s.bool("invert", &mut c.cursor_invert);
         s.int("trail", 0, 2000, &mut c.trail);
         s.int("trail_from", 1, 1000, &mut c.trail_from);
         s.finish();
@@ -755,6 +845,7 @@ s.get("undercurl", "\"thin\", \"thick\", \"thin-dense\" or \"thick-dense\"", &mu
         s.int("min_tabs", 1, 100, &mut t.min_tabs);
         s.int("side_width", 8, 100, &mut t.side_width);
         s.int("margin", 0, 100, &mut t.margin);
+        s.int("padding", 0, 50, &mut t.padding);
         s.bool("active_bold", &mut t.active_bold);
         s.bool("active_italic", &mut t.active_italic);
         s.bool("bold", &mut t.bold);
@@ -828,10 +919,14 @@ s.get("undercurl", "\"thin\", \"thick\", \"thin-dense\" or \"thick-dense\"", &mu
         s.num("touch_speed", 0.1, 100.0, &mut c.touch_speed);
         s.words("pager", &mut c.pager);
         s.bool("on_output", &mut c.scroll_on_output);
+        s.bool("on_key", &mut c.scroll_on_key);
+        s.bool("in_programs", &mut c.wheel_in_programs);
         s.finish();
 
         let mut s = section(&mut root, "behavior", warn);
         s.bool("copy_on_select", &mut c.copy_on_select);
+        s.bool("copy_clears", &mut c.copy_clears);
+        s.bool("typing_clears", &mut c.typing_clears);
         // From before there was a section for the bell.
         s.choice("bell", &[("urgent", true), ("none", false)], &mut c.ring.urgent);
         s.bool("confirm_close", &mut c.confirm_close);
@@ -866,6 +961,7 @@ s.get("undercurl", "\"thin\", \"thick\", \"thin-dense\" or \"thick-dense\"", &mu
         s.bool("default_keys", &mut defaults);
         s.get("mod", "modifiers like \"ctrl+shift\"", &mut leader, |v| v.as_str().filter(|m| parse_mods(m).is_some()).map(String::from));
         s.num("sequence_timeout", 0.0, 60.0, &mut c.sequence_timeout);
+        s.get("option_as_alt", "\"none\", \"left\", \"right\" or \"both\"", &mut c.option_as_alt, |v| v.as_str().filter(|v| ["none", "left", "right", "both"].contains(v)).map(String::from));
         s.get("remap", "a table like { super = \"ctrl\" }", &mut c.remap, |v| v.as_table()?.iter().map(|(a, b)| Some((parse_mods(a)?, parse_mods(b.as_str()?)?))).collect());
         s.finish();
 
@@ -907,8 +1003,13 @@ s.get("undercurl", "\"thin\", \"thick\", \"thin-dense\" or \"thick-dense\"", &mu
 
         c.actions = own;
         let colors = root.remove("colors");
+        // `load` has read those files.
+        root.remove("include");
         let mut s = Section { name: "", table: root, warn };
         s.get("theme", "a theme name", &mut c.theme_name, |v| v.as_str().map(String::from));
+        s.text("theme_light", &mut c.theme_light);
+        s.text("theme_dark", &mut c.theme_dark);
+        match DESKTOP.load(Ordering::Relaxed) { LIGHT if !c.theme_light.is_empty() => c.theme_name = c.theme_light.clone(), DARK if !c.theme_dark.is_empty() => c.theme_name = c.theme_dark.clone(), _ => {} }
         s.get("shell", "a program like \"fish\", or a command like [\"fish\", \"-l\"]", &mut c.shell, |v| match v {
             Value::String(p) => (!p.trim().is_empty()).then(|| Some(vec![p.clone()])),
             _ => v.as_array()?.iter().map(|a| a.as_str().map(String::from)).collect::<Option<Vec<_>>>()
@@ -949,6 +1050,26 @@ mod tests {
         let (a, b) = (parse(DEFAULT_CONFIG).0, parse("").0);
         assert_eq!(format!("{:?}", ((a.theme, a.font_size, a.columns, a.rows, a.padding), a.max_fps, a.history, (a.ring, a.tabs, a.panes, a.scrollbar, a.mouse, a.back, a.font, a.pager, a.clipboard_read, a.blink_interval, a.unfocused), a.confirm_close, a.images, a.image_memory, a.tab_buttons, (a.trail, a.trail_from, a.blink_stop, a.cursor_thickness, a.touch_speed, a.scroll_on_output, a.dim, a.min_contrast, (a.start, a.position, a.title, a.class)), (a.confirm_paste, a.paste_trim, a.clipboard_write, a.notifications, a.notify_after, a.hold, a.term, a.editor, a.session, a.remote, a.keys.len()))),
                    format!("{:?}", ((b.theme, b.font_size, b.columns, b.rows, b.padding), b.max_fps, b.history, (b.ring, b.tabs, b.panes, b.scrollbar, b.mouse, b.back, b.font, b.pager, b.clipboard_read, b.blink_interval, b.unfocused), b.confirm_close, b.images, b.image_memory, b.tab_buttons, (b.trail, b.trail_from, b.blink_stop, b.cursor_thickness, b.touch_speed, b.scroll_on_output, b.dim, b.min_contrast, (b.start, b.position, b.title, b.class)), (b.confirm_paste, b.paste_trim, b.clipboard_write, b.notifications, b.notify_after, b.hold, b.term, b.editor, b.session, b.remote, b.keys.len()))));
+    }
+
+    #[test]
+    fn newer_settings_match_the_shipped_file() {
+        let show = |c: Config| format!("{:?}", ((c.theme_light, c.theme_dark, c.unfocused_opacity, c.opacity_everywhere, c.balance_padding, c.show_size, c.directory), (c.cursor_opacity, c.cursor_invert, c.scroll_on_key, c.wheel_in_programs, c.copy_clears, c.typing_clears, c.option_as_alt)));
+        assert_eq!(show(parse(DEFAULT_CONFIG).0), show(parse("").0));
+        assert_eq!(parse("theme_light=1\n[window]\ndirectory=''\n[cursor]\nopacity=2\n[keyboard]\noption_as_alt='x'").1.len(), 4);
+    }
+
+    #[test]
+    fn included_files_come_before_the_config() {
+        let dir = std::env::temp_dir().join(format!("wisp-include-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.toml"), "[font]\nsize=20\nfamily='A'\n[window]\nrows=7").unwrap();
+        std::fs::write(dir.join("b.toml"), "include='a.toml'\n[font]\nfamily='B'").unwrap();
+        std::fs::write(dir.join("config.toml"), "include=['a.toml','b.toml','none.toml']\n[window]\nrows=9").unwrap();
+        let (c, w) = Config::load(&dir.join("config.toml"), &["font.size=21".into()]).unwrap();
+        assert_eq!((c.font_size, c.font.family.as_str(), c.rows), (21.0, "B", 9));
+        assert_eq!(w.len(), 2, "{w:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

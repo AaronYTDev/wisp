@@ -41,9 +41,14 @@ const APPEARANCE: &[Setting] = &[
     set("font", "size", "Font size", float(4.0, 128.0, 0.5), "In points."),
     set("font", "line_height", "Line height", float(0.5, 3.0, 0.05), "1.2 adds 20% more space between lines."),
     set("font", "bold_is_bright", "Bold is bright", Kind::Bool, "Bold text also uses the bright colors."),
+    set("", "theme_light", "Theme by day", Kind::Theme, "Used instead while the desktop is light. Delete it to always use the theme above."),
+    set("", "theme_dark", "Theme by night", Kind::Theme, "Used instead while the desktop is dark. Delete it to always use the theme above."),
     set("window", "opacity", "Opacity", float(0.0, 1.0, 0.05), "Below 1.0 the background becomes see-through. Text stays solid."),
+    set("window", "unfocused_opacity", "Opacity elsewhere", float(0.0, 1.0, 0.05), "Times the opacity while another window is used."),
+    set("window", "opacity_everywhere", "All see-through", Kind::Bool, "Background colors of programs become see-through too."),
     set("window", "blur", "Blur", Kind::Bool, "Blurs what is behind a see-through window, where the desktop can do that."),
     set("window", "padding", "Padding", int(0, 200, 1), "Pixels around the text. The config file also takes [top, right, bottom, left]."),
+    set("window", "balance_padding", "Balance padding", Kind::Bool, "Shares the room left over between all sides of the text."),
     set("background", "image", "Picture", Kind::Text, "A PNG, JPEG, GIF or WebP file behind the text, such as ~/Pictures/hills.jpg"),
     set("background", "fit", "Picture size", Kind::Choice(&["cover", "contain", "stretch", "tile", "mirror", "center"]), "How the picture fills the window."),
     set("background", "tint", "Picture tint", float(0.0, 1.0, 0.05), "How much of the background color covers the picture, so that text stays readable."),
@@ -54,6 +59,8 @@ const APPEARANCE: &[Setting] = &[
     set("cursor", "style", "Cursor", Kind::Choice(&["block", "beam", "underline"]), "Shape of the cursor. Programs may change it."),
     set("cursor", "unfocused", "Cursor elsewhere", Kind::Choice(&["hollow", "same", "block", "beam", "underline", "none"]), "Its shape while the window or pane is not in use."),
     set("cursor", "thickness", "Cursor thickness", float(0.5, 10.0, 0.5), "Of the beam and the underline."),
+    set("cursor", "opacity", "Cursor opacity", float(0.0, 1.0, 0.05), "Below 1.0 the text shows through."),
+    set("cursor", "invert", "Invert cursor", Kind::Bool, "Swaps the colors of the text instead of using the cursor color."),
     set("cursor", "blink", "Cursor blinks", Kind::Bool, "Programs may change this too."),
     set("cursor", "blink_interval", "Blink speed", int(50, 10_000, 50), "Milliseconds on, and then off."),
     set("cursor", "blink_stop", "Stop blinking", float(0.0, 86400.0, 5.0), "Seconds without a key after which it stays on. 0 never stops."),
@@ -76,6 +83,8 @@ const TEXT: &[Setting] = &[
     set("font", "strike_position", "Move strike", float(-50.0, 50.0, 1.0), "Pixels to move the line through struck text."),
     set("font", "strike_thickness", "Strike thickness", float(0.2, 10.0, 0.2), "1.0 is the usual thickness."),
     set("font", "box_thickness", "Box thickness", float(0.2, 10.0, 0.2), "Of lines that programs draw boxes with."),
+    set("font", "draw_boxes", "Draw boxes", Kind::Bool, "Off takes lines and blocks from the font, which may leave gaps."),
+    set("font", "fake_styles", "Fake styles", Kind::Bool, "Makes bold and italic for fonts that have none."),
     set("font", "gamma", "Text weight", float(0.3, 3.0, 0.1), "Above 1.0 text gets heavier, below it lighter."),
     set("font", "contrast", "Sharper text", float(0.0, 1.0, 0.1), "Strengthens the edges of letters."),
     set("font", "min_contrast", "Least contrast", float(1.0, 21.0, 0.5), "Changes text colors that are hard to read. 4.5 is easy to read, 1 changes nothing."),
@@ -90,6 +99,8 @@ const WINDOW: &[Setting] = &[
     set("window", "columns", "Columns", int(10, 1000, 1), "Width of new windows, in characters."),
     set("window", "rows", "Rows", int(3, 500, 1), "Height of new windows, in lines."),
     set("window", "resize_in_steps", "Resize in steps", Kind::Bool, "Whole lines and columns only, where the desktop can do that."),
+    set("window", "show_size", "Show size", Kind::Bool, "Shows columns and rows while the window is resized."),
+    set("window", "directory", "Start folder", Kind::Text, "Where new terminals start: current, home or a folder such as ~/src"),
     set("window", "session", "Session", Kind::Text, "A file with tabs and panes to open at the start; see the README."),
     set("window", "class", "Window class", Kind::Text, "The name desktops know new windows by, for their rules."),
     set("window", "max_fps", "Frame limit", int(10, 1000, 10), "Most redraws per second. Nothing is drawn while nothing changes."),
@@ -114,6 +125,7 @@ const TABS: &[Setting] = &[
     set("tabs", "activity", "Activity sign", Kind::Text, "Stands for {activity} when something was printed in a tab. Empty is off."),
     set("tabs", "max_width", "Widest tab", int(7, 200, 1), "In characters."),
     set("tabs", "side_width", "Side bar width", int(8, 100, 1), "In characters, for a bar on the left or right."),
+    set("tabs", "padding", "Bar padding", int(0, 50, 1), "Pixels above and below the text of the bar."),
     set("tabs", "margin", "Bar margin", int(0, 100, 1), "Characters free at both ends of the bar."),
     set("tabs", "min_tabs", "Show from", int(1, 100, 1), "Number of tabs from which \"auto\" shows the bar."),
     set("tabs", "active_bold", "Active bold", Kind::Bool, "Bold text on the open tab."),
@@ -142,8 +154,12 @@ const BEHAVIOR: &[Setting] = &[
     set("scroll", "wheel_lines", "Wheel speed", float(0.1, 100.0, 1.0), "Lines per wheel notch."),
     set("scroll", "touch_speed", "Touchpad speed", float(0.1, 100.0, 0.1), "1.0 follows the fingers."),
     set("scroll", "on_output", "Jump to output", Kind::Bool, "New output scrolls back down."),
+    set("scroll", "on_key", "Typing jumps down", Kind::Bool, "Typing scrolls back to the newest line."),
+    set("scroll", "in_programs", "Wheel in programs", Kind::Bool, "The wheel sends arrow keys to programs such as less."),
     set("scroll", "pager", "Pager", Kind::Words, "Program that ctrl+shift+h shows the history with."),
     set("behavior", "copy_on_select", "Copy on select", Kind::Bool, "Selecting also copies to the main clipboard."),
+    set("behavior", "copy_clears", "Copying deselects", Kind::Bool, "Copying ends the selection."),
+    set("behavior", "typing_clears", "Typing deselects", Kind::Bool, "Typing ends the selection."),
     set("behavior", "confirm_close", "Confirm closing", Kind::Bool, "Ask before closing a tab where a program is running."),
     set("behavior", "confirm_paste", "Confirm pasting", Kind::Bool, "Ask before pasting several lines or control characters."),
     set("behavior", "paste_trim", "Trim pastes", Kind::Bool, "Leaves out spaces and line breaks at the end."),
@@ -176,6 +192,8 @@ const BEHAVIOR: &[Setting] = &[
     set("keyboard", "default_keys", "Default keys", Kind::Bool, "Off leaves only the keys you set."),
     set("keyboard", "mod", "Key \"mod\"", Kind::Text, "What mod stands for in keys such as mod+t."),
     set("keyboard", "sequence_timeout", "Sequence time", float(0.0, 60.0, 0.5), "Seconds for the next key of a sequence such as ctrl+a>c. 0 waits."),
+    set("keyboard", "option_as_alt", "Option is Alt", Kind::Choice(&["none", "left", "right", "both"]), "macOS only: which Option keys act as Alt instead of typing signs."),
+    set("", "include", "More files", Kind::Words, "Files with settings beside this one. What is set here comes before them."),
     set("images", "enabled", "Images", Kind::Bool, "Let programs show pictures. Try it with: wisp img FILE"),
     set("images", "memory", "Image memory", int(16, 8192, 16), "Megabytes of image data kept per screen."),
 ];
@@ -459,7 +477,7 @@ fn keys(buf: &mut Vec<u8>, flush: bool) -> Vec<In> {
 
 /// What happens with the text or entry picked in a popup.
 #[derive(Clone)]
-enum Goal { Set(Setting), KeyName, KeyAction(String), EnvName, EnvValue(String), AliasName, AliasValue(String) }
+enum Goal { Find, Set(Setting), KeyName, KeyAction(String), EnvName, EnvValue(String), AliasName, AliasValue(String) }
 
 enum Popup {
     Text { title: String, text: Vec<char>, at: usize, goal: Goal, error: Option<String> },
@@ -682,7 +700,8 @@ impl Editor {
             Kind::Choice(c) => c.iter().map(|s| s.to_string()).collect(),
             Kind::Theme => config::theme_names(&self.doc.path),
             Kind::Font => {
-                let out = std::process::Command::new("fc-list").args([":spacing=mono", "family"]).output().map(|o| o.stdout).unwrap_or_default();
+                let scanned = || crate::fontscan::monospace().join("\n").into_bytes();
+                let out = std::process::Command::new("fc-list").args([":spacing=mono", "family"]).output().map_or_else(|_| scanned(), |o| o.stdout);
                 let mut v: Vec<String> = String::from_utf8_lossy(&out).lines().filter_map(|l| l.split(',').next()).map(|l| l.trim().replace('\\', ""))
                     .filter(|l| !l.is_empty()).collect();
                 v.sort();
@@ -702,6 +721,22 @@ impl Editor {
     fn text(&mut self, title: &str, now: &str, goal: Goal) {
         let text: Vec<char> = now.chars().collect();
         self.popup = Some(Popup::Text { title: title.into(), at: text.len(), text, goal, error: None });
+    }
+
+    /// Every setting, as its page, name and key, with where it is.
+    fn places(&mut self) -> Vec<(String, usize, usize)> {
+        let was = self.page;
+        let mut out = vec![];
+        for page in 0..PAGES.len() {
+            self.page = page;
+            out.extend(self.rows().iter().enumerate().filter_map(|(i, r)| match r {
+                Row::Setting(s) => Some((format!("{}  ({}: {})", s.label, PAGES[page], s.key), page, i)),
+                Row::Color(k, l) => Some((format!("{l}  ({}: {k})", PAGES[page]), page, i)),
+                _ => None,
+            }));
+        }
+        self.page = was;
+        out
     }
 
     fn activate(&mut self) {
@@ -792,6 +827,7 @@ impl Editor {
     /// Finishes a popup. Text that makes no sense keeps it open, with an explanation.
     fn accept(&mut self, goal: Goal, value: String) -> Result<(), String> {
         match goal {
+            Goal::Find => if let Some((_, page, at)) = self.places().into_iter().find(|p| p.0 == value) { self.go(page); self.at = at; },
             Goal::Set(s) if s.kind == Kind::Color => {
                 let v = parse_value(s.kind, &value)?;
                 let r = self.put(s.section, s.key, v);
@@ -917,6 +953,7 @@ impl Editor {
             In::End => self.at = n.saturating_sub(1),
             In::Left | In::Right | In::Char('h' | 'l') => if let Some(Row::Setting(s)) = self.rows().get(self.at) { self.step(s, matches!(k, In::Right | In::Char('l'))); },
             In::Enter | In::Char(' ') => self.activate(),
+            In::Char('/') | In::Ctrl('f') => { let all = self.places().into_iter().map(|p| p.0).collect(); self.list("Find a setting", all, "", Goal::Find); }
             In::Char('a') => self.add(),
             In::Char('d') | In::Delete => self.delete(),
             In::Char('r') => self.reset(),
@@ -956,7 +993,7 @@ impl Editor {
         let room = height.saturating_sub(HEAD + FOOT);
         let mut lines: Vec<String> = vec![];
         let mut cursor = None;
-        let (mut help, mut hint, mut footer) = (String::new(), String::new(), "Tab: next page   r: reset   u: undo   e: open file   q: quit");
+        let (mut help, mut hint, mut footer) = (String::new(), String::new(), "Tab: next page   /: find   r: reset   u: undo   e: open file   q: quit");
         if let Some(e) = &self.file().error {
             for l in ["The config file has a mistake, so it cannot be edited here.", e, "", "Press e to open the file and fix it, or q to quit."] { lines.push(fit(l, width)); }
             footer = "e: open file   q: quit";
@@ -1212,6 +1249,16 @@ mod tests {
             }
         }
         assert!(ACTIONS.iter().all(|a| parse_action(a).is_some()));
+        done(e);
+    }
+
+    #[test]
+    fn settings_are_found_by_name() {
+        let mut e = editor("find", "");
+        send(&mut e, "/ligat\r");
+        assert!(matches!(e.rows()[e.at], Row::Setting(s) if s.key == "ligatures"), "page {} row {}", e.page, e.at);
+        send(&mut e, "/colors: bright_red\r");
+        assert!(matches!(&e.rows()[e.at], Row::Color(k, _) if k == "bright_red"));
         done(e);
     }
 
