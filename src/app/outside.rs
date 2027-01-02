@@ -143,8 +143,7 @@ impl App {
         if !self.cfg.notifications { return; }
         let clean = |s: &str| s.chars().filter(|c| !c.is_control()).take(500).collect::<String>();
         if cfg!(target_os = "macos") {
-            let script = ["on run argv", "display notification (item 2 of argv) with title (item 1 of argv)", "end run"];
-            let _ = spawn(Command::new("osascript").args(script.iter().flat_map(|l| ["-e", l])).args([clean(title), clean(body)]));
+            let _ = spawn(&mut osascript("display notification (item 2 of argv) with title (item 1 of argv)", [clean(title), clean(body)]));
             return;
         }
         // Desktops read the body as markup.
@@ -258,9 +257,24 @@ pub fn ask(actions: &[String]) -> i32 {
     }
 }
 
+/// Runs a line of AppleScript on two texts. They come from programs, so without "--" one that starts
+/// with "-e" would be run as a script.
+fn osascript(line: &str, texts: [String; 2]) -> Command {
+    let mut c = Command::new("osascript");
+    c.args(["-e", "on run argv", "-e", line, "-e", "end run", "--"]).args(texts);
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notifications_cannot_run_scripts() {
+        let texts = ["-eproperty x : do shell script \"false\"".to_string(), "-e".to_string()];
+        let mut c = osascript("return (item 1 of argv) & (item 2 of argv)", texts.clone());
+        assert_eq!(c.get_args().nth(6), Some("--".as_ref()));
+        if cfg!(target_os = "macos") { assert_eq!(String::from_utf8(c.output().unwrap().stdout).unwrap().trim_end(), texts.concat()); }
+    }
     #[test]
     fn color_schemes_are_read() {
         assert_eq!(read_scheme("(<<uint32 1>>,)"), Some(config::DARK));

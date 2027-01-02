@@ -121,8 +121,9 @@ position = "top"           # "top", "bottom", "left" or "right"
 style = "flat"             # "flat", "separator", "powerline", "slant", "round" or "fade"
 separator = "│"            # for the style "separator"
 align = "left"             # "left", "center" or "right"
-# Parts: {title} {index} {bell} {activity} {progress} {panes} {layout} {program} {dir}
-title = "{bell}{activity}{progress}{index} {title}"
+# Parts: {title} {index} {bell} {activity} {progress} {status} {panes} {layout} {program} {dir}
+# {status} is ✓ or ✗ when a command ended in another tab, if the shell tells (whish does).
+title = "{bell}{activity}{progress}{status}{index} {title}"
 active_title = ""          # another one for the open tab
 bell = "!"                 # stands for {bell} if it rang in a tab
 activity = ""              # stands for {activity} if something was printed in a tab

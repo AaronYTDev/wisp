@@ -390,12 +390,13 @@ impl Canvas<'_> {
         if shapes != Ligatures::Off {
             done.resize(cells.len(), false);
             let plain = |c: &Cell| c.c.is_ascii_graphic() && c.marks[0] == '\0' && (shapes == Ligatures::On || (c.cursor == CursorShape::Hidden && !c.flags.contains(HERE)));
-            let mut i = 0;
+            let (mut i, mut text) = (0, String::new());
             while i < cells.len() {
                 let s = style(&cells[i]);
                 let n = cells[i..].iter().take(128).take_while(|c| plain(c) && style(c) == s).count();
                 if n > 0 {
-                    let text: String = cells[i..i + n].iter().map(|c| c.c).collect();
+                    text.clear();
+                    text.extend(cells[i..i + n].iter().map(|c| c.c));
                     if let Some(list) = fonts.shape(&text, s) {
                         for (cell, id, dx, dy) in list.iter() { if let Some(g) = fonts.glyph(*id) { self.glyph(g, (x0 + (i + cell) * cw) as i32 + dx, base - dy, clip, cells[i + cell].fg); } }
                         done[i..i + n].fill(true);

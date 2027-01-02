@@ -207,8 +207,11 @@ impl App {
             let mut covered = false;
             if let Some(Some(n)) = names.get(i) { sheet.big(n); images.clear(); }
             if here {
+                // The text of such a link can claim to lead elsewhere, so show where it goes.
+                let target = self.link.as_ref().filter(|l| l.0 == l.1).map(|l| &l.2);
                 match (&self.popup, &self.message, &self.mode) {
                     (Some(pop), ..) if !matches!(pop, Popup::Panes { .. }) => { sheet.popup(pop); if matches!(pop, Popup::List { .. }) { images.clear(); } covered = !matches!(pop, Popup::Hints { .. }); }
+                    _ if target.is_some() => { sheet.line(&format!(" {}", target.map_or("", |t| t)), self.pal.theme.accent); covered = true; }
                     (_, Some((m, _)), _) => { sheet.line(&format!(" {m}"), self.pal.theme.accent); covered = true; }
                     (_, _, Some(m)) => { sheet.line(&format!(" {m}   Esc: leave this mode"), self.pal.theme.accent); covered = true; }
                     _ => {}

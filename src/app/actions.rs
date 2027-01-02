@@ -17,6 +17,9 @@ use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
+/// The most matches of a search that are counted.
+const MATCHES: usize = 1000;
+
 impl App {
     // ---- Clipboard ----------------------------------------------------------------------------
 
@@ -229,7 +232,7 @@ impl App {
             Action::SelectAll | Action::SelectWord | Action::SelectLine | Action::SelectOutput | Action::ExtendSelection => self.select_here(&a),
             Action::OpenLink => if let Some((_, _, url)) = self.link_at() { self.open(&url); },
 
-            Action::Search => self.open_popup(Popup::Search { query: String::new(), found: true, pattern: false }),
+            Action::Search => self.open_popup(Popup::Search { query: String::new(), found: true, pattern: false, place: String::new() }),
             Action::Hints(what, re) => self.hints(what, &re),
             Action::Unicode => self.open_popup(Popup::Unicode(String::new())),
             Action::Palette => { let all = popup::palette(&self.cfg); self.open_popup(Popup::List { title: "do", all, query: String::new(), at: 0 }); }
@@ -341,10 +344,16 @@ impl App {
             (Some(r), Direction::Right) if again => r.end.add(&*term, Boundary::None, 1),
             _ => bottom,
         };
+        let mut place = String::new();
         let hit = if query.is_empty() { None } else {
             RegexSearch::new(&escaped).ok().and_then(|mut re| {
                 let side = if dir == Direction::Left { Side::Right } else { Side::Left };
-                term.search_next(&mut re, origin, dir, side, None)
+                let hit = term.search_next(&mut re, origin, dir, side, None)?;
+                // Counting a very long history would make typing slow.
+                let all: Vec<Point> = RegexIter::new(Point::new(term.topmost_line(), Column(0)), bottom, Direction::Right, &term, &mut re).take(MATCHES).map(|m| *m.start()).collect();
+                let more = if all.len() == MATCHES { "+" } else { "" };
+                place = match all.iter().position(|p| p == hit.start()) { Some(i) => format!("{}/{}{more}", i + 1, all.len()), None => format!("{}{more}", all.len()) };
+                Some(hit)
             })
         };
         let ok = hit.is_some() || query.is_empty();
@@ -355,7 +364,7 @@ impl App {
             sel
         });
         drop(term);
-        if let Some(Popup::Search { found, .. }) = &mut self.popup { *found = ok; }
+        if let Some(Popup::Search { found, place: p, .. }) = &mut self.popup { (*found, *p) = (ok, place); }
         self.dirty = true;
     }
 

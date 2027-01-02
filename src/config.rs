@@ -728,7 +728,7 @@ impl Config {
             font_size: 11.0, min_contrast: 1.0, dim: 0.33, bold_is_bright: false,
             blur: false, start: Start::Normal, position: None, resize_in_steps: false, title: "{title}".into(), class: "wisp".into(), transparent: vec![],
             back: Background { image: String::new(), fit: Fit::Cover, tint: 0.0, logo: String::new(), logo_position: "bottom-right".into(), logo_opacity: 0.5, logo_size: 0.0 },
-            tabs: Tabs { edge: Edge::Top, style: TabStyle::Flat, align: Align::Left, after_close: AfterClose::Near, title: "{bell}{activity}{progress}{index} {title}".into(), active_title: String::new(), separator: "│".into(),
+            tabs: Tabs { edge: Edge::Top, style: TabStyle::Flat, align: Align::Left, after_close: AfterClose::Near, title: "{bell}{activity}{progress}{status}{index} {title}".into(), active_title: String::new(), separator: "│".into(),
                 max_width: 28, min_tabs: 2, side_width: 20, active_bold: false, active_italic: false, bold: false, italic: false, bell: "!".into(), activity: String::new(), new_at_end: false, margin: 0, padding: 4 },
             panes: Panes { layouts: LAYOUTS.iter().map(|l| l.1).collect(), borders: Borders::Between, border_width: 1, gap: 0, dim: 0.0, place: NewPlace::After, main_size: 0.5, main_count: 1,
                 mirrored: false, step: 0.05, titles: false, title: "{index} {title}".into(), letters: "asdfghjklqwertyuiopzxcvbnm1234567890".into(), focus_follows_mouse: false },

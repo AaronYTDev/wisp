@@ -119,7 +119,7 @@ const TABS: &[Setting] = &[
     set("tabs", "style", "Tab style", Kind::Choice(&["flat", "separator", "powerline", "slant", "round", "fade"]), "Look of the tabs."),
     set("tabs", "separator", "Tab separator", Kind::Text, "For the style \"separator\"."),
     set("tabs", "align", "Align tabs", Kind::Choice(&["left", "center", "right"]), "Where tabs are in a bar they don't fill."),
-    set("tabs", "title", "Tab title", Kind::Text, "Parts: {index} {title} {bell} {activity} {progress} {panes} {layout} {program} {dir}"),
+    set("tabs", "title", "Tab title", Kind::Text, "Parts: {index} {title} {bell} {activity} {progress} {status} {panes} {layout} {program} {dir}"),
     set("tabs", "active_title", "Active tab title", Kind::Text, "The same for the open tab. Empty uses the one above."),
     set("tabs", "bell", "Bell sign", Kind::Text, "Stands for {bell} when it rang in a tab."),
     set("tabs", "activity", "Activity sign", Kind::Text, "Stands for {activity} when something was printed in a tab. Empty is off."),

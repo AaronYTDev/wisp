@@ -200,7 +200,8 @@ It is off by default because actions can type commands, so anything running in w
 | F11 | fullscreen |
 
 Mouse: double-click selects a word, triple-click a line, Alt+drag a block. Middle-click pastes the
-selection. Ctrl+click (also Cmd+click on macOS) opens a link. Hold Shift to select inside programs that use the mouse.
+selection. Ctrl+click (also Cmd+click on macOS) opens a link. When the text of a link hides
+where it goes, the bottom line shows it. Hold Shift to select inside programs that use the mouse.
 
 ## How it works
 

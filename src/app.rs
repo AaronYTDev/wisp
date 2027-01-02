@@ -100,6 +100,8 @@ struct Pane {
     /// When the running command was started.
     started: Option<Instant>,
     progress: Option<u8>,
+    /// How the last command ended, if that was while the tab was not open.
+    ended: Option<u8>,
     marks: Vec<(usize, RegexSearch)>,
     /// The program ended, and the pane stays until a key is pressed.
     dead: bool,
@@ -461,7 +463,7 @@ impl App {
             self.cfg.image_memory << 20, self.cfg.images, Arc::new(move || wake.send_event(Event::Wakeup)))));
         let sender = pty::spawn(pty, term.clone(), gfx.clone(), listener.clone()).map_err(|e| e.to_string())?;
         let told = (ws.num_lines, ws.num_cols, ws.cell_width, ws.cell_height);
-        Ok(Pane { id, term, gfx, listener, pty: sender, pending, pid, tty, title: String::new(), settings: false, told, area: None, geo, bell: false, flash: None, started: None, progress: None,
+        Ok(Pane { id, term, gfx, listener, pty: sender, pending, pid, tty, title: String::new(), settings: false, told, area: None, geo, bell: false, flash: None, started: None, progress: None, ended: None,
             marks: vec![], dead: false, cells: vec![], old_cells: vec![], signs: vec![], old_signs: vec![], old_title: vec![], old_clear: 0 })
     }
 
@@ -585,6 +587,7 @@ impl App {
         (t.bell, t.activity) = (false, false);
         let k = t.active;
         t.panes[k].bell = false;
+        for p in &mut t.panes { p.ended = None; }
         if changed && self.focused { self.report_focus(true); }
         self.animate_at = None;
         self.full = true;
@@ -679,6 +682,7 @@ impl App {
                 "bell" => if t.bell { out += &self.cfg.tabs.bell },
                 "activity" => if t.activity { out += &self.cfg.tabs.activity },
                 "progress" => if let Some(n) = t.panes.iter().filter_map(|p| p.progress).min() { out += &format!("{n}% ") },
+                "status" => if let Some(s) = t.panes.iter().filter_map(|p| p.ended).max() { out += if s == 0 { "✓ " } else { "✗ " } },
                 "panes" => if t.panes.len() > 1 { out += &t.panes.len().to_string() },
                 "layout" => out += config::LAYOUTS.iter().find(|l| l.1 == if t.plan.zoomed { Layout::Stack } else { t.plan.layout }).map_or("", |l| l.0),
                 "program" => out += &p.program().unwrap_or_default(),
@@ -893,6 +897,7 @@ impl App {
             Notice::Done(status) => {
                 p.progress = None;
                 let Some(time) = p.started.take().map(|t| t.elapsed()) else { return };
+                if i != self.active { p.ended = status.map(|s| (s != 0) as u8); self.dirty = true; }
                 let title = Self::pane_title(p).to_string();
                 let code = status.map_or(String::new(), |s| s.to_string());
                 if self.cfg.notify_after > 0 && away && time.as_secs() >= self.cfg.notify_after as u64 {
