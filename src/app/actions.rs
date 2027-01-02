@@ -101,6 +101,10 @@ impl App {
             Action::PasteSelection => self.paste(true),
             Action::NewTab => if let Err(e) = self.new_tab(None, None) { self.say(e) },
             Action::NewTabWith(s) => if let Err(e) = self.new_tab(shell_line(&s), None) { self.say(e) },
+            Action::ReopenTab => match self.closed.pop() {
+                Some((name, dir)) => match self.new_tab(None, dir) { Ok(()) => { self.tabs[self.active].name = name; self.update_title(); } Err(e) => self.say(e) },
+                None => self.say("no closed tab to open again"),
+            },
             Action::CloseTab => self.ask_close_tab(self.active, el),
             Action::NextTab => self.select_tab((self.active + 1) % n),
             Action::PrevTab => self.select_tab((self.active + n - 1) % n),
@@ -225,7 +229,7 @@ impl App {
             Action::SelectAll | Action::SelectWord | Action::SelectLine | Action::SelectOutput | Action::ExtendSelection => self.select_here(&a),
             Action::OpenLink => if let Some((_, _, url)) = self.link_at() { self.open(&url); },
 
-            Action::Search => self.open_popup(Popup::Search { query: String::new(), found: true }),
+            Action::Search => self.open_popup(Popup::Search { query: String::new(), found: true, pattern: false }),
             Action::Hints(what, re) => self.hints(what, &re),
             Action::Unicode => self.open_popup(Popup::Unicode(String::new())),
             Action::Palette => { let all = popup::palette(&self.cfg); self.open_popup(Popup::List { title: "do", all, query: String::new(), at: 0 }); }
@@ -323,12 +327,12 @@ impl App {
 
     /// Finds the next match and selects it, which also highlights it and lets it be copied.
     fn find(&mut self, dir: Direction, again: bool) {
-        let Some(Popup::Search { query, .. }) = &self.popup else { return };
-        let query = query.clone();
+        let Some(Popup::Search { query, pattern, .. }) = &self.popup else { return };
+        let (query, pattern) = (query.clone(), *pattern);
         let mut term = self.pane().term.lock();
         let current = term.selection.as_ref().and_then(|x| x.to_range(&term));
         let escaped: String = query.chars().flat_map(|c| {
-            let special = c.is_ascii_punctuation();
+            let special = !pattern && c.is_ascii_punctuation();
             special.then_some('\\').into_iter().chain([c])
         }).collect();
         let bottom = Point::new(term.bottommost_line(), term.last_column());
@@ -380,6 +384,10 @@ impl App {
                     _ => {}
                 }
                 return;
+            }
+            Key::Named(NamedKey::Tab) if matches!(self.popup, Some(Popup::Search { .. })) => {
+                if let Some(Popup::Search { pattern, .. }) = &mut self.popup { *pattern = !*pattern; }
+                return self.find(Direction::Left, false);
             }
             Key::Named(NamedKey::Backspace) => true,
             _ if self.mods.control_key() || self.mods.alt_key() => return,

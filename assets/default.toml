@@ -156,7 +156,7 @@ mirrored = false           # main panes on the right or at the bottom
 letters = "asdfghjklqwertyuiopzxcvbnm1234567890"  # to choose panes, links and text by
 
 [mouse]
-links = true               # Ctrl+click opens links
+links = true               # Ctrl+click opens links (also Cmd+click on macOS)
 link_style = "single"      # underline: "single", "double", "curly", "dotted", "dashed" or "none"
 link_always = false        # underline links that programs make all the time
 link_starts = ["https://", "http://", "mailto:"]

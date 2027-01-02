@@ -42,7 +42,7 @@ Or download `wisp-macos.pkg` from the [latest release](https://github.com/AaronY
 signed it, so macOS blocks a copy downloaded with a browser the first time: allow it under System Settings, Privacy &
 Security. The command above avoids this.
 
-The usual Command keys work (Cmd+C, V, T, W, N, K, F, D, 1 to 9 and comma). `option_as_alt` under `[keyboard]` makes Option
+The usual Command keys work (Cmd+C, V, T, W, N, K, F, D, 1 to 9 and comma; Cmd+Shift+T, [ and ] for tabs). `option_as_alt` under `[keyboard]` makes Option
 act as Alt. See-through windows and whish are not available there.
 
 To uninstall, delete `wisp.app` and the command (`which wisp` shows where it is).
@@ -184,6 +184,7 @@ It is off by default because actions can type commands, so anything running in w
 | Ctrl+Shift+PageUp / PageDown | move tab |
 | Ctrl+Shift+Enter / X | new pane / close pane |
 | Alt+Shift+arrows, Ctrl+Shift+] / [ | switch panes |
+| Ctrl+Shift+O | open the last closed tab again, in its folder |
 | Ctrl+Shift+L / Z | next layout / show only this pane |
 | Ctrl+Shift+P | all actions |
 | Ctrl+Shift+E | open a link by typing its letters |
@@ -191,7 +192,7 @@ It is off by default because actions can type commands, so anything running in w
 | Ctrl+Shift+, / . | previous / next prompt |
 | Ctrl+Shift+H / G | history / last output in a pager |
 | Ctrl+Plus / Minus / 0 | zoom |
-| Ctrl+Shift+F | search the scrollback |
+| Ctrl+Shift+F | search the scrollback; Tab switches to patterns (regex) |
 | Shift+PageUp / PageDown / Home / End | scroll |
 | Ctrl+Shift+K | clear the screen and scrollback |
 | Ctrl+Shift+Y | preview the next theme |
@@ -199,7 +200,7 @@ It is off by default because actions can type commands, so anything running in w
 | F11 | fullscreen |
 
 Mouse: double-click selects a word, triple-click a line, Alt+drag a block. Middle-click pastes the
-selection. Ctrl+click opens a link. Hold Shift to select inside programs that use the mouse.
+selection. Ctrl+click (also Cmd+click on macOS) opens a link. Hold Shift to select inside programs that use the mouse.
 
 ## How it works
 

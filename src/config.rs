@@ -134,7 +134,7 @@ pub enum Action {
     // Panes
     Split(Option<Dir>, String), ClosePane, NextPane, PrevPane, LastPane, Focus(Dir), MovePane(Dir), PaneForward, PaneBackward, Resize(Dir), EqualPanes, ZoomPane, NextLayout, SetLayout(Layout), RotateSplit, PaneToTab, SelectPane, Broadcast,
     // Tabs and windows
-    NewTabWith(String), LastTab, SelectTab, RenameTab, CloseOtherTabs, CloseOtherPanes, CloseWindow, Maximize, ToggleTitleBar, ToggleTabBar, Session(String),
+    NewTabWith(String), ReopenTab, LastTab, SelectTab, RenameTab, CloseOtherTabs, CloseOtherPanes, CloseWindow, Maximize, ToggleTitleBar, ToggleTabBar, Session(String),
     // History and the clipboard
     HalfUp, HalfDown, PromptUp, PromptDown, ShowHistory, ShowOutput, CopyOutput, SelectAll, CopyOrInterrupt, CopyColors, ClearHistory, ClearScreen, Reset, CopyTo(String), PasteFrom(String),
     // Mouse
@@ -458,7 +458,7 @@ pub fn load_theme(name: &str, config: &Path, warn: &mut Vec<String>) -> Theme {
 
 /// Every action without an argument, for menus.
 pub const ACTIONS: &[&str] = &[
-    "none", "copy", "paste", "paste_selection", "new_tab", "close_tab", "next_tab", "prev_tab", "move_tab_left", "move_tab_right",
+    "none", "copy", "paste", "paste_selection", "new_tab", "close_tab", "reopen_tab", "next_tab", "prev_tab", "move_tab_left", "move_tab_right",
     "new_window", "zoom_in", "zoom_out", "zoom_reset", "scroll_up", "scroll_down", "page_up", "page_down", "scroll_top",
     "scroll_bottom", "clear", "search", "fullscreen", "next_theme", "edit_config", "reload_config",
     "split", "split_left", "split_right", "split_up", "split_down", "close_pane", "next_pane", "prev_pane", "last_pane", "focus_left", "focus_right", "focus_up", "focus_down",
@@ -495,7 +495,7 @@ pub fn parse_action(s: &str) -> Option<Action> {
     }
     Some(match s {
         "none" => None, "copy" => Copy, "paste" => Paste, "paste_selection" => PasteSelection,
-        "new_tab" => NewTab, "close_tab" => CloseTab, "next_tab" => NextTab, "prev_tab" => PrevTab,
+        "new_tab" => NewTab, "close_tab" => CloseTab, "reopen_tab" => ReopenTab, "next_tab" => NextTab, "prev_tab" => PrevTab,
         "move_tab_left" => MoveTabLeft, "move_tab_right" => MoveTabRight, "new_window" => NewWindow,
         "zoom_in" => ZoomIn, "zoom_out" => ZoomOut, "zoom_reset" => ZoomReset,
         "scroll_up" => ScrollUp, "scroll_down" => ScrollDown, "page_up" => PageUp, "page_down" => PageDown,
@@ -608,7 +608,7 @@ pub fn parse_key(s: &str) -> Option<(ModifiersState, BindKey)> {
 
 pub const DEFAULT_KEYS: &[(&str, &str)] = &[
     ("ctrl+shift+c", "copy"), ("ctrl+shift+v", "paste"), ("shift+insert", "paste_selection"),
-    ("ctrl+shift+t", "new_tab"), ("ctrl+shift+w", "close_tab"), ("ctrl+shift+n", "new_window"),
+    ("ctrl+shift+t", "new_tab"), ("ctrl+shift+w", "close_tab"), ("ctrl+shift+o", "reopen_tab"), ("ctrl+shift+n", "new_window"),
     ("ctrl+tab", "next_tab"), ("ctrl+shift+tab", "prev_tab"),
     ("ctrl+pagedown", "next_tab"), ("ctrl+pageup", "prev_tab"),
     ("ctrl+shift+pageup", "move_tab_left"), ("ctrl+shift+pagedown", "move_tab_right"),
@@ -627,6 +627,9 @@ pub const DEFAULT_KEYS: &[(&str, &str)] = &[
     #[cfg(target_os = "macos")] ("super+c", "copy"),
     #[cfg(target_os = "macos")] ("super+v", "paste"),
     #[cfg(target_os = "macos")] ("super+t", "new_tab"),
+    #[cfg(target_os = "macos")] ("super+shift+t", "reopen_tab"),
+    #[cfg(target_os = "macos")] ("super+shift+]", "next_tab"),
+    #[cfg(target_os = "macos")] ("super+shift+[", "prev_tab"),
     #[cfg(target_os = "macos")] ("super+w", "close_pane"),
     #[cfg(target_os = "macos")] ("super+n", "new_window"),
     #[cfg(target_os = "macos")] ("super+k", "clear"),

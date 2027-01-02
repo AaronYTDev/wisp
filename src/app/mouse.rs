@@ -157,7 +157,7 @@ impl App {
             self.drag = Drag::Bar(grab);
             return self.drag_scroller(grab);
         }
-        if pressed && code == 0 && self.mods.control_key() && let Some((_, _, url)) = self.link.clone() {
+        if pressed && code == 0 && self.link_key() && let Some((_, _, url)) = self.link.clone() {
             self.button = None;
             return self.open(&url);
         }
@@ -290,10 +290,13 @@ impl App {
         }
     }
 
-    /// While Ctrl is held, finds the link under the pointer, including ones wrapped over lines.
+    /// Whether the key that opens links is held: Ctrl, and on macOS also Cmd.
+    fn link_key(&self) -> bool { self.mods.control_key() || (cfg!(target_os = "macos") && self.mods.super_key()) }
+
+    /// While that key is held, finds the link under the pointer, including ones wrapped over lines.
     pub(super) fn update_link(&mut self) {
         let here = self.pane_at() == Some(self.tab().active);
-        let new = if self.mods.control_key() && here && self.cfg.mouse.links { self.link_at() } else { None };
+        let new = if self.link_key() && here && self.cfg.mouse.links { self.link_at() } else { None };
         if new != self.link {
             self.link = new;
             self.update_pointer();

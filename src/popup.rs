@@ -9,7 +9,7 @@ pub struct Choice { pub label: String, pub note: String, pub pick: Pick }
 pub struct Mark { pub from: Point, pub to: Point, pub text: String, pub keys: String }
 
 pub enum Popup {
-    Search { query: String, found: bool },
+    Search { query: String, found: bool, pattern: bool },
     List { title: &'static str, all: Vec<Choice>, query: String, at: usize },
     /// Every mark is chosen by typing its keys.
     Hints { marks: Vec<Mark>, typed: String, what: Hint },
@@ -82,7 +82,7 @@ impl Sheet<'_> {
         let th = &self.pal.theme;
         let (accent, red) = (th.accent, th.ansi[1]);
         match p {
-            Popup::Search { query, found } => self.line(&format!(" find: {query}▏ {}", if *found { "  Enter: older  Shift+Enter: newer  Esc: close" } else { "  no match" }), if *found { accent } else { red }),
+            Popup::Search { query, found, pattern } => self.line(&format!(" find{}: {query}▏ {}", if *pattern { " pattern" } else { "" }, if *found { "  Enter: older  Shift+Enter: newer  Tab: text or pattern  Esc: close" } else { "  no match  Tab: text or pattern" }), if *found { accent } else { red }),
             Popup::Rename(t) => self.line(&format!(" name of this tab: {t}▏   Enter: keep, empty for its own  Esc: cancel"), accent),
             Popup::Unicode(t) => self.line(&format!(" character: U+{t}▏  {}   Enter: type it  Esc: cancel", unicode(t).map_or(String::new(), String::from)), accent),
             Popup::Ask { text, .. } => self.line(&format!(" {text}  y/n"), th.ansi[3]),

@@ -29,6 +29,9 @@ Usage: wisp [options] [-e command [args...]]
 
   -e, --command CMD...     run a command instead of the shell (must be last)
   -d, --directory DIR      start in DIR
+      --title TEXT         title of the window
+      --class NAME         class of the window, for the rules of the desktop
+      --hold               keep the window open when the command ends
   -o, --option KEY=VALUE   override a setting, e.g. -o font.size=14 -o theme=nord
   -c, --config FILE        use another config file
       --list-themes        print the available themes
@@ -78,6 +81,8 @@ fn main() {
             "-c" | "--config" => { args.config = value().into(); custom = true; }
             "-o" | "--option" => { let v = value(); args.overrides.push(v); }
             "-d" | "--directory" => args.directory = Some(value().into()),
+            "--title" | "--class" => { let v = toml::Value::String(value()); args.overrides.push(format!("window.{}={v}", &a[2..])); }
+            "--hold" => args.overrides.push("behavior.hold=true".into()),
             "-e" | "--command" => {
                 let cmd: Vec<String> = it.by_ref().collect();
                 if cmd.is_empty() { fail("-e needs a command"); }

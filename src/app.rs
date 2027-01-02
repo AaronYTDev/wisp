@@ -179,6 +179,8 @@ struct App {
     tabs: Vec<Tab>,
     active: usize,
     /// Tabs by when they were used, the latest first.
+    /// Names and folders of closed tabs, to open them again.
+    closed: Vec<(Option<String>, Option<PathBuf>)>,
     recent: Vec<u64>,
     next_id: u64,
     size: (usize, usize),
@@ -263,7 +265,7 @@ pub fn run(args: Args) -> Result<(), String> {
     let now = Instant::now();
     let mut app = App {
         pal: Palette::new(&cfg, true), fonts, zoom: 0.0, scale: 1.0,
-        args, cfg, proxy, window: None, surface: None, clipboard: None, buffers: HashMap::new(), socket: None, following: false, tabs: vec![], active: 0, recent: vec![], next_id: 1,
+        args, cfg, proxy, window: None, surface: None, clipboard: None, buffers: HashMap::new(), socket: None, following: false, closed: vec![], tabs: vec![], active: 0, recent: vec![], next_id: 1,
         size: (1, 1), old_bar: vec![], back: None, animate_at: None, cursor_was: None, trail: None, dirty: true, full: true, last_frame: None,
         visible: true, focused: true, blink_on: true, blink_at: None, last_key: now, ime_at: (usize::MAX, 0),
         message: message.map(|m| (m, now + Duration::from_secs(10))), reload_at: None, popup: None, last_bell: None,
@@ -592,6 +594,11 @@ impl App {
 
     fn close_tab(&mut self, i: usize, el: &ActiveEventLoop) {
         if i >= self.tabs.len() { return; }
+        let t = &self.tabs[i];
+        if !t.pane().settings {
+            self.closed.push((t.name.clone(), t.pane().cwd()));
+            if self.closed.len() > 20 { self.closed.remove(0); }
+        }
         let id = self.tabs[i].id;
         for p in &self.tabs[i].panes { p.pty.send(Msg::Shutdown); }
         self.hook("tab_closed", &[]);
