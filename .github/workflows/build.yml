@@ -59,9 +59,45 @@ jobs:
           path: wisp-*.tar.gz*
           if-no-files-found: error
 
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-apple-darwin --target aarch64-apple-darwin
+          rustup default stable
+      - name: Test
+        run: cargo test --locked
+      - name: Build for both kinds of Mac
+        run: cargo build --release --locked --target x86_64-apple-darwin --target aarch64-apple-darwin
+      - name: Pack
+        run: |
+          lipo -create -output wisp target/x86_64-apple-darwin/release/wisp target/aarch64-apple-darwin/release/wisp
+          packaging/macos.sh wisp wisp-macos.pkg
+          shasum -a 256 wisp-macos.pkg > wisp-macos.pkg.sha256
+      - name: Install the package and open a window
+        run: |
+          sudo installer -pkg wisp-macos.pkg -target /
+          /usr/local/bin/wisp --version
+          codesign --verify --strict /Applications/wisp.app
+          perl -e 'alarm 60; exec @ARGV' /Applications/wisp.app/Contents/MacOS/wisp -d /usr -e sh -c 'pwd > /tmp/wisp-ran'
+          grep -qx /usr /tmp/wisp-ran
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wisp-macos
+          path: wisp-macos.pkg*
+          if-no-files-found: error
+
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -73,4 +109,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" wisp-*.tar.gz* --verify-tag --generate-notes --title "wisp ${GITHUB_REF_NAME#v}"
+        run: gh release create "$GITHUB_REF_NAME" wisp-*.tar.gz* wisp-macos.pkg* --verify-tag --generate-notes --title "wisp ${GITHUB_REF_NAME#v}"

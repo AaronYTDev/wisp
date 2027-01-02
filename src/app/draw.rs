@@ -265,7 +265,7 @@ impl App {
                 let mut row = row.to_vec();
                 let edges: Vec<(usize, Cell)> = row.iter().enumerate().filter(|(_, c)| matches!(c.c, '\u{e0b0}'..='\u{e0bf}' | '╱' | '│')).map(|(i, c)| (i, *c)).collect();
                 for (i, _) in &edges { row[*i].c = ' '; }
-                canvas.row(&mut self.fonts, &row, bar_area.x, y + 4);
+                canvas.row(&mut self.fonts, &row, bar_area.x, y + self.cfg.tabs.padding);
                 for (i, c) in edges { canvas.shape(c.c, (bar_area.x + i * cw, y), (cw, line_h), self.fonts.stroke, c.fg); }
             }
             canvas.back = back;

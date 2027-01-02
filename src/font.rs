@@ -1,10 +1,12 @@
-//! Font discovery (via fontconfig's `fc-match`) and glyph rasterization.
+//! Font discovery (via fontconfig's `fc-match`, or `fontscan` without it) and glyph rasterization.
 use crate::boxdraw;
 use crate::config::{FontSetup, Ligatures};
 use memmap2::Mmap;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use swash::shape::ShapeContext;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content};
 use swash::zeno::{Angle, Transform};
@@ -69,24 +71,104 @@ pub struct Fonts {
     cache: HashMap<u32, u32>,
 }
 
-fn load(pattern: &str, style: u8) -> Option<Face> {
-    let out = Command::new("fc-match")
-        .args(["-f", "%{file}\n%{index}\n%{weight}\n%{slant}\n%{fontvariations}", pattern]).output().ok()?;
+/// A font as fontconfig describes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found { pub file: PathBuf, pub index: u32, pub weight: f32, pub slant: f32, pub vars: Vec<(String, f32)> }
+
+/// Answers to `find`, and whether they are from an earlier run. Zooming needs no other process.
+type Answers = HashMap<String, Arc<OnceLock<(Option<Found>, bool)>>>;
+static FOUND: LazyLock<Mutex<Answers>> = LazyLock::new(Default::default);
+/// Answers written down by an earlier run. Asking takes longer than all the rest of the start, so these
+/// are used at once and checked by `verify` when there is time. After that, they are not used any more.
+static WRITTEN: LazyLock<Mutex<HashMap<String, Found>>> = LazyLock::new(|| Mutex::new(cache_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| t.lines().filter_map(read_line).collect()).unwrap_or_default()));
+
+fn hold<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+
+fn cache_file() -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?;
+    Some(dir.join("wisp/fonts"))
+}
+
+fn read_line(line: &str) -> Option<(String, Found)> {
+    let v: Vec<&str> = line.split('\t').collect();
+    let [pattern, file, index, weight, slant, vars] = v[..] else { return None };
+    Some((pattern.into(), Found { file: file.into(), index: index.parse().ok()?, weight: weight.parse().ok()?, slant: slant.parse().ok()?, vars: read_vars(vars) }))
+}
+fn write_line(pattern: &str, f: &Found) -> Option<String> {
+    let vars = f.vars.iter().map(|(t, n)| format!("{t}={n}")).collect::<Vec<_>>().join(",");
+    let line = format!("{pattern}\t{}\t{}\t{}\t{}\t{vars}", f.file.to_str()?, f.index, f.weight, f.slant);
+    (line.matches('\t').count() == 5 && !line.contains('\n')).then_some(line)
+}
+fn read_vars(s: &str) -> Vec<(String, f32)> { s.split(',').filter_map(|v| { let (t, n) = v.split_once('=')?; Some((t.into(), n.parse().ok()?)) }).collect() }
+
+fn written(pattern: &str) -> Option<Found> { hold(&WRITTEN).get(pattern).filter(|f| f.file.exists()).cloned() }
+
+fn find(pattern: &str) -> Option<Found> {
+    let slot = hold(&FOUND).entry(pattern.into()).or_default().clone();
+    slot.get_or_init(|| match written(pattern) { Some(f) => (Some(f), true), None => (ask(pattern), false) }).0.clone()
+}
+
+/// Forgets which fonts were found, in case others were installed since.
+pub fn forget() { hold(&WRITTEN).clear(); hold(&FOUND).clear(); }
+
+/// Looks for the fonts every window needs while the rest of wisp starts.
+pub fn prepare(setup: &FontSetup) {
+    for p in [0, BOLD].map(|style| pattern(setup, style)) { if written(&p).is_none() { std::thread::spawn(move || find(&p)); } }
+}
+
+/// Asks again about fonts from an earlier run, and writes all answers down for the next one.
+/// Returns whether any font is another one now.
+pub fn verify() -> bool {
+    let known: Vec<_> = hold(&FOUND).iter().filter_map(|(p, a)| a.get().map(|a| (p.clone(), a.clone()))).collect();
+    let now: Vec<_> = known.iter().map(|(p, (old, early))| (p, if *early { ask(p) } else { old.clone() })).collect();
+    let changed = now.iter().zip(&known).any(|(n, k)| n.1 != k.1.0);
+    let mut all = std::mem::take(&mut *hold(&WRITTEN));
+    let before = all.clone();
+    for (p, f) in now { match f { Some(f) => { all.insert(p.clone(), f); } None => { all.remove(p); } } }
+    if changed { hold(&FOUND).clear(); }
+    // Every strange character adds an entry, so start over at some point.
+    if all.len() > 300 { all.clear(); }
+    if all != before && let Some(file) = cache_file() {
+        let mut lines: Vec<String> = all.iter().filter_map(|(p, f)| write_line(p, f)).collect();
+        lines.sort();
+        if let Some(d) = file.parent() { let _ = std::fs::create_dir_all(d); }
+        // Other windows may be reading it.
+        let new = file.with_extension(std::process::id().to_string());
+        let _ = std::fs::write(&new, lines.join("\n") + "\n").and_then(|_| std::fs::rename(&new, &file));
+    }
+    changed
+}
+
+fn pattern(setup: &FontSetup, style: u8) -> String {
+    let own = [&setup.family, &setup.bold, &setup.italic, &setup.bold_italic][style as usize & 3];
+    if !own.is_empty() && style != 0 { return own.clone(); }
+    format!("{}{}{}", setup.family, if style & BOLD != 0 { ":bold" } else { "" }, if style & ITALIC != 0 { ":italic" } else { "" })
+}
+
+fn ask(pattern: &str) -> Option<Found> {
+    if cfg!(target_os = "macos") { return crate::fontscan::find(pattern); }
+    let Ok(out) = Command::new("fc-match").args(["-f", "%{file}\n%{index}\n%{weight}\n%{slant}\n%{fontvariations}", pattern]).output() else { return crate::fontscan::find(pattern) };
     let out = String::from_utf8(out.stdout).ok()?;
     let mut lines = out.split('\n');
-    let file = std::fs::File::open(lines.next()?).ok()?;
+    Some(Found {
+        file: lines.next().filter(|f| !f.is_empty())?.into(),
+        index: lines.next()?.parse().unwrap_or(0),
+        // Weight is a range such as "[0 200]" for variable fonts: they embolden themselves.
+        weight: lines.next().unwrap_or("").parse().unwrap_or(200.0),
+        slant: lines.next().unwrap_or("").parse().unwrap_or(0.0),
+        vars: read_vars(lines.next().unwrap_or("")),
+    })
+}
+
+fn load(pattern: &str, style: u8) -> Option<Face> {
+    let Found { file, index, weight, slant, vars } = find(pattern)?;
+    let file = std::fs::File::open(file).ok()?;
     // SAFETY: font files are replaced, not modified in place, by package managers.
     let data = unsafe { Mmap::map(&file) }.ok()?;
-    let index: u32 = lines.next()?.parse().unwrap_or(0);
-    // Weight is a range such as "[0 200]" for variable fonts: they embolden themselves.
-    let weight = lines.next().unwrap_or("").parse::<f32>().unwrap_or(200.0);
-    let slant = lines.next().unwrap_or("").parse::<f32>().unwrap_or(0.0);
-    let vars: Vec<(&str, f32)> = lines.next().unwrap_or("").split(',')
-        .filter_map(|v| { let (t, n) = v.split_once('=')?; Some((t, n.parse().ok()?)) }).collect();
     let font = FontRef::from_index(&data, (index & 0xffff) as usize)?;
     let instance = (index >> 16) as usize;
     let coords = if !vars.is_empty() {
-        font.variations().normalized_coords(vars.iter().copied()).collect()
+        font.variations().normalized_coords(vars.iter().map(|v| (v.0.as_str(), v.1))).collect()
     } else if instance > 0 {
         font.instances().nth(instance - 1).map(|i| i.normalized_coords().collect()).unwrap_or_default()
     } else { vec![] };
@@ -132,7 +214,7 @@ impl Fonts {
         let id = if code < 128 { self.ascii[style as usize][code] }
             else { self.cache.get(&key).copied().unwrap_or(u32::MAX) };
         let id = if id != u32::MAX { id } else {
-            let g = boxdraw::draw(c, self.cell_w, self.cell_h, self.baseline, self.box_stroke)
+            let g = self.setup.draw_boxes.then(|| boxdraw::draw(c, self.cell_w, self.cell_h, self.baseline, self.box_stroke)).flatten()
                 .or_else(|| self.rasterize(c, style, cells));
             self.glyphs.push(g);
             let id = self.glyphs.len() as u32 - 1;
@@ -146,10 +228,8 @@ impl Fonts {
     fn style_face(&mut self, style: u8) -> usize {
         if let Some(i) = self.styles[style as usize] { return i; }
         let own = [&self.setup.family, &self.setup.bold, &self.setup.italic, &self.setup.bold_italic][style as usize & 3];
-        let pattern = if own.is_empty() || style == 0 { format!("{}{}{}", self.setup.family,
-            if style & BOLD != 0 { ":bold" } else { "" }, if style & ITALIC != 0 { ":italic" } else { "" }) } else { own.clone() };
         // A font chosen for this style is used the way it is.
-        let i = match load(&pattern, if own.is_empty() { style } else { 0 }) {
+        let i = match load(&pattern(&self.setup, style), if own.is_empty() && self.setup.fake_styles { style } else { 0 }) {
             Some(f) => { self.faces.push(f); self.faces.len() - 1 }
             None => 0,
         };
@@ -280,4 +360,16 @@ fn fit_color(g: Glyph, max_w: usize, cell_h: usize, baseline: i32) -> Glyph {
         }
     }
     Glyph { left: (max_w - w.min(max_w)) as i32 / 2, top: baseline - (cell_h - h) as i32 / 2, w, h, color: true, data }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn answers_survive_being_written_down() {
+        let f = Found { file: "/a b/c.ttf".into(), index: 65536, weight: 80.0, slant: 0.0, vars: vec![("wght".into(), 700.5)] };
+        assert_eq!(read_line(&write_line("X:bold", &f).unwrap()), Some(("X:bold".into(), f.clone())));
+        assert_eq!(write_line("X\tY", &f), None);
+        for bad in ["", "a\tb", "a\tb\tc\td\te\tf"] { assert!(read_line(bad).is_none()); }
+    }
 }

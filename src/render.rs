@@ -30,6 +30,7 @@ pub struct Palette {
     pub colors: [u32; 269], pub theme: Theme, pub alpha: u32, bold_is_bright: bool, dim: u32, min_contrast: f32,
     /// Backgrounds that are see-through like the default one.
     transparent: Vec<u32>,
+    see_through: bool, cursor_alpha: u32, cursor_invert: bool,
     readable: std::cell::RefCell<std::collections::HashMap<(u32, u32), u32>>,
 }
 
@@ -39,7 +40,7 @@ pub fn mix(a: u32, b: u32, t: u32) -> u32 {
 }
 
 impl Palette {
-    pub fn new(cfg: &crate::config::Config) -> Self {
+    pub fn new(cfg: &crate::config::Config, focused: bool) -> Self {
         let (theme, dim) = (&cfg.theme, (cfg.dim * 255.0) as u32);
         let mut p = [0u32; 269];
         p[..16].copy_from_slice(&theme.ansi);
@@ -54,7 +55,9 @@ impl Palette {
         for i in 0..8 { p[NamedColor::DimBlack as usize + i] = mix(theme.ansi[i], theme.bg, dim); }
         p[NamedColor::BrightForeground as usize] = theme.fg;
         p[NamedColor::DimForeground as usize] = mix(theme.fg, theme.bg, dim);
-        Palette { colors: p, theme: theme.clone(), alpha: (cfg.opacity * 255.0).round() as u32, bold_is_bright: cfg.bold_is_bright, dim, min_contrast: cfg.min_contrast, transparent: cfg.transparent.clone(), readable: Default::default() }
+        // softbuffer has no see-through windows on a Mac.
+        let opacity = if cfg!(target_os = "macos") { 1.0 } else { cfg.opacity * if focused { 1.0 } else { cfg.unfocused_opacity } };
+        Palette { colors: p, theme: theme.clone(), alpha: (opacity * 255.0).round() as u32, see_through: cfg.opacity_everywhere && opacity < 1.0, cursor_alpha: (cfg.cursor_opacity * 255.0).round() as u32, cursor_invert: cfg.cursor_invert, bold_is_bright: cfg.bold_is_bright, dim, min_contrast: cfg.min_contrast, transparent: cfg.transparent.clone(), readable: Default::default() }
     }
 
     /// Moves `fg` toward white or black until it stands out enough from `bg`.
@@ -195,7 +198,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, pal: &Palette, view: &mut View
             if f.contains(Flags::INVERSE) { bg = 0xff00_0000 | fg; fg = bg_rgb; }
             let point = Point::new(line, Column(col));
             if !marked.is_empty() && let Some((n, _)) = marked.iter().find(|(_, m)| m.contains(&point)) { (fg, bg) = (mark_fg[*n], 0xff00_0000 | mark_bg[*n]); }
-            if !pal.transparent.is_empty() && bg >> 24 == 255 && pal.transparent.contains(&(bg & 0xff_ffff)) { bg = pal.clear(bg & 0xff_ffff); }
+            if bg >> 24 == 255 && (pal.see_through || (!pal.transparent.is_empty() && pal.transparent.contains(&(bg & 0xff_ffff)))) { bg = pal.clear(bg & 0xff_ffff); }
             if content.selection.is_some_and(|s| s.contains(point)) {
                 bg = 0xff00_0000 | pal.theme.selection;
                 if fg == pal.theme.selection || f.contains(Flags::INVERSE) { fg = pal.theme.fg; }
@@ -236,10 +239,13 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, pal: &Palette, view: &mut View
             Unfocused::Hollow => CursorShape::HollowBlock, Unfocused::Same => content.cursor.shape, Unfocused::Block => CursorShape::Block, Unfocused::Beam => CursorShape::Beam, Unfocused::Underline => CursorShape::Underline, Unfocused::None => CursorShape::Hidden,
         } };
         let i = row * cols + col;
+        let (under, ink) = (if out[i].bg == clear { default_bg } else { out[i].bg & 0xff_ffff }, out[i].fg);
+        let color = mix(under, if pal.cursor_invert { ink } else { color }, pal.cursor_alpha);
         if shape == CursorShape::Block {
             let wide = out[i].flags.contains(Flags::WIDE_CHAR) && col + 1 < cols;
             for c in &mut out[i..=i + wide as usize] {
-                let text = more.cursor_text.unwrap_or(default_bg);
+                let text = if pal.cursor_invert { under } else { more.cursor_text.unwrap_or(default_bg) };
+                let text = mix(c.fg, text, pal.cursor_alpha);
                 c.fg = text;
                 c.line_color = text;
                 c.bg = 0xff00_0000 | color;

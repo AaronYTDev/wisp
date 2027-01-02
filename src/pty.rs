@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(r.cursor(), (0, 0));
         r.feed("x\x1b[38;2;0;1;44m\u{10eeee}\u{305}\u{10eeee}\u{10eeee}\r\n\u{10eeee}\u{30d}\u{30d}\u{10eeee}\x1b[m");
         let (cfg, _) = config::Config::load(std::path::Path::new("/nonexistent"), &[]).unwrap();
-        let pal = render::Palette::new(&cfg);
+        let pal = render::Palette::new(&cfg, true);
         let mut cells = vec![];
         let f = render::snapshot(&r.term, &pal, &mut render::View { focused: true, cursor_visible: true, link: None, link_flags: alacritty_terminal::term::cell::Flags::empty(), show_links: false, unfocused: crate::config::Unfocused::Hollow, marks: &mut [], fade: 0, flash: None }, &mut cells);
         let run = |row, col, n, prow, pcol| crate::gfx::Run { row, col, n, id: 300, pid: 0, prow, pcol };
