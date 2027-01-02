@@ -30,14 +30,22 @@ Artifacts (needs a GitHub login).
 
 ### macOS
 
-Download `wisp-macos.pkg` from the [latest release](https://github.com/AaronYTDev/wisp/releases/latest), for macOS 11
-or newer on Apple and Intel processors. It installs `/Applications/wisp.app` and the command `/usr/local/bin/wisp`.
-The package is not signed by Apple, so macOS blocks it the first time: allow it under System Settings, Privacy & Security.
+The same command works on macOS 11 or newer, on Apple and Intel processors:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AaronYTDev/wisp/main/install.sh | sh
+```
+
+It installs `wisp.app` to Applications and the command `wisp`. Run it again to update.
+
+Or download `wisp-macos.pkg` from the [latest release](https://github.com/AaronYTDev/wisp/releases/latest). Apple has not
+signed it, so macOS blocks a copy downloaded with a browser the first time: allow it under System Settings, Privacy &
+Security. The command above avoids this.
 
 The usual Command keys work (Cmd+C, V, T, W, N, K, F, D, 1 to 9 and comma). `option_as_alt` under `[keyboard]` makes Option
 act as Alt. See-through windows and whish are not available there.
 
-To uninstall, delete those two.
+To uninstall, delete `wisp.app` and the command (`which wisp` shows where it is).
 
 ### Uninstalling on Linux
 

@@ -1,33 +1,78 @@
 #!/bin/sh
-# Installs wisp and its shell, whish, for the current user. No root needed.
+# Installs wisp for the current user, on Linux with its shell, whish. No root needed.
 # Downloads the binary of the latest release. With --source (-s) it builds wisp instead: from the
 # copy of the source this script is in, or, when run on its own, from the newest source on GitHub.
 # Arguments after --source go to cargo, such as: ./install.sh --source --features wayland
 set -e
 
 repo=https://github.com/AaronYTDev/wisp
+# Another place to download from, for testing.
+from=${WISP_DOWNLOAD:-$repo/releases/latest/download}
+os=$(uname -s)
 
 fail() {
     echo "$1" >&2
     exit 1
 }
 
+# Downloads a file of the latest release to $tmp and checks it. One curl for both parts saves connecting twice.
+download() {
+    echo "Downloading wisp..."
+    curl -fsSL -o "$tmp/$1" "$from/$1" -o "$tmp/$1.sha256" "$from/$1.sha256" || fail "Could not download $1. $other"
+    if command -v sha256sum >/dev/null; then set -- "$1" sha256sum; else set -- "$1" shasum -a 256; fi
+    (cd "$tmp" && file=$1 && shift && "$@" -c "$file.sha256" >/dev/null) ||
+        fail "The download is damaged: its checksum does not match. Nothing was installed."
+}
+
+# Installs wisp.app from the package of the latest release, for Apple and Intel processors.
+install_app() {
+    download wisp-macos.pkg
+    if [ -e /Applications/wisp.app ] && [ ! -w /Applications/wisp.app ]; then
+        echo "wisp was installed with the package before, so updating it needs your password."
+        sudo installer -pkg "$tmp/wisp-macos.pkg" -target / >/dev/null
+        echo "Installed $(/usr/local/bin/wisp --version) to /Applications/wisp.app"
+        return
+    fi
+    pkgutil --expand-full "$tmp/wisp-macos.pkg" "$tmp/pkg"
+    new=$(find "$tmp/pkg" -type d -name wisp.app | head -n 1)
+    version=$("$new/Contents/MacOS/wisp" --version) || fail "wisp does not run here (it needs macOS 11 or newer). Nothing was installed."
+    apps=/Applications
+    [ -w "$apps" ] || apps="$HOME/Applications"
+    mkdir -p "$apps"
+    rm -rf "$apps/wisp.app"
+    mv "$new" "$apps/wisp.app"
+    # A folder that is in PATH already, if there is one.
+    bin="$HOME/.local/bin"
+    for dir in /opt/homebrew/bin /usr/local/bin; do
+        case ":$PATH:" in *":$dir:"*) if [ -w "$dir" ]; then bin=$dir; break; fi ;; esac
+    done
+    mkdir -p "$bin"
+    ln -sf "$apps/wisp.app/Contents/MacOS/wisp" "$bin/wisp"
+    echo "Installed $version to $apps/wisp.app, and the command $bin/wisp"
+    path_note
+}
+
+path_note() {
+    case ":$PATH:" in
+        *":$bin:"*) ;;
+        *)
+            if [ "$os" = Darwin ]; then
+                echo "To use the command wisp, run this and open a new window: echo 'export PATH=\"$bin:\$PATH\"' >> ~/.zprofile"
+            else
+                echo "Note: $bin is not in your PATH yet; log out and in, or add it."
+            fi ;;
+    esac
+}
+
 # Downloads the latest release to $tmp and sets $built to its binary.
 download_binary() {
-    other="To build wisp from source instead, use --source."
-    [ "$(uname -s)" = Linux ] || fail "There is no ready-made binary for $(uname -s). $other"
+    [ "$os" = Linux ] || fail "There is no ready-made binary for $os. $other"
     case "$(uname -m)" in
         x86_64 | amd64) name=wisp-x86_64-linux ;;
         aarch64 | arm64) name=wisp-aarch64-linux ;;
         *) fail "There is no ready-made binary for $(uname -m). $other" ;;
     esac
-    echo "Downloading wisp..."
-    for file in "$name.tar.gz" "$name.tar.gz.sha256"; do
-        curl -fsSL -o "$tmp/$file" "$repo/releases/latest/download/$file" ||
-            fail "Could not download $file. $other"
-    done
-    (cd "$tmp" && sha256sum -c "$name.tar.gz.sha256" >/dev/null) ||
-        fail "The download is damaged: its checksum does not match. Nothing was installed."
+    download "$name.tar.gz"
     tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
     built="$tmp/$name/wisp"
 }
@@ -57,6 +102,7 @@ build_from_source() {
 # The work is in a function so that an interrupted download of this script runs nothing.
 main() {
 source=
+other="To build wisp from source instead, use --source."
 case "${1-}" in
     "") ;;
     -s | --source) source=1; shift ;;
@@ -73,9 +119,10 @@ new="$bin/.wisp.new"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp" "$new"' EXIT
 trap 'exit 1' HUP INT TERM
+if [ -z "$source" ] && [ "$os" = Darwin ]; then install_app; return; fi
 if [ "$source" ]; then build_from_source "$@"; else download_binary; fi
 
-mkdir -p "$bin" "$apps"
+mkdir -p "$bin"
 install -m755 "$built" "$new"
 # Keep the installed version if the new one does not start, for example with a glibc that is too old.
 if ! version=$("$new" --version); then
@@ -83,6 +130,13 @@ if ! version=$("$new" --version); then
     fail "The ready-made binary does not run here (it needs glibc 2.35 or newer). Nothing was installed. $other"
 fi
 mv -f "$new" "$bin/wisp"
+if [ "$os" = Darwin ]; then
+    # whish and menu entries are for Linux.
+    echo "Installed $version to $bin/wisp"
+    path_note
+    return
+fi
+mkdir -p "$apps"
 cat > "$apps/wisp.desktop" <<D
 [Desktop Entry]
 Type=Application
@@ -99,7 +153,7 @@ echo "Installed $version to $bin/wisp"
 if ! { curl -fsSL -o "$tmp/whish.sh" https://raw.githubusercontent.com/AaronYTDev/whish/main/install.sh && sh "$tmp/whish.sh" ${source:+--source}; }; then
     echo "Note: whish, the shell made for wisp, could not be installed. wisp uses your login shell instead." >&2
 fi
-case ":$PATH:" in *":$bin:"*) ;; *) echo "Note: $bin is not in your PATH yet; log out and in, or add it." ;; esac
+path_note
 }
 
 main "$@"
