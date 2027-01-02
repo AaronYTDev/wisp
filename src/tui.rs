@@ -1,6 +1,6 @@
 //! `wisp config`: a settings editor that runs in the terminal. It edits the config file in place,
 //! keeping comments, and every change is saved at once, so wisp shows it right away.
-use crate::config::{self, ACTIONS, Config, DEFAULT_CONFIG, DEFAULT_KEYS, NAMES, parse_action, parse_color, parse_key};
+use crate::config::{self, ACTIONS, EXTRA, Config, DEFAULT_CONFIG, DEFAULT_KEYS, NAMES, parse_action, parse_color, parse_key, parse_keys};
 use crate::tty::Tty;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -42,34 +42,154 @@ const APPEARANCE: &[Setting] = &[
     set("font", "line_height", "Line height", float(0.5, 3.0, 0.05), "1.2 adds 20% more space between lines."),
     set("font", "bold_is_bright", "Bold is bright", Kind::Bool, "Bold text also uses the bright colors."),
     set("window", "opacity", "Opacity", float(0.0, 1.0, 0.05), "Below 1.0 the background becomes see-through. Text stays solid."),
-    set("window", "padding", "Padding", int(0, 200, 1), "Pixels between the text and the window's edge."),
+    set("window", "blur", "Blur", Kind::Bool, "Blurs what is behind a see-through window, where the desktop can do that."),
+    set("window", "padding", "Padding", int(0, 200, 1), "Pixels around the text. The config file also takes [top, right, bottom, left]."),
+    set("background", "image", "Picture", Kind::Text, "A PNG, JPEG, GIF or WebP file behind the text, such as ~/Pictures/hills.jpg"),
+    set("background", "fit", "Picture size", Kind::Choice(&["cover", "contain", "stretch", "tile", "mirror", "center"]), "How the picture fills the window."),
+    set("background", "tint", "Picture tint", float(0.0, 1.0, 0.05), "How much of the background color covers the picture, so that text stays readable."),
+    set("background", "logo", "Logo", Kind::Text, "A small picture in a corner, behind the text."),
+    set("background", "logo_position", "Logo place", Kind::Choice(&["bottom-right", "bottom-left", "top-right", "top-left", "bottom", "top", "left", "right", "center"]), "Where the logo goes."),
+    set("background", "logo_opacity", "Logo opacity", float(0.0, 1.0, 0.05), "0 hides it."),
+    set("background", "logo_size", "Logo size", float(0.0, 1.0, 0.05), "Share of the window's shorter side, or 0 for its own size."),
     set("cursor", "style", "Cursor", Kind::Choice(&["block", "beam", "underline"]), "Shape of the cursor. Programs may change it."),
+    set("cursor", "unfocused", "Cursor elsewhere", Kind::Choice(&["hollow", "same", "block", "beam", "underline", "none"]), "Its shape while the window or pane is not in use."),
+    set("cursor", "thickness", "Cursor thickness", float(0.5, 10.0, 0.5), "Of the beam and the underline."),
     set("cursor", "blink", "Cursor blinks", Kind::Bool, "Programs may change this too."),
+    set("cursor", "blink_interval", "Blink speed", int(50, 10_000, 50), "Milliseconds on, and then off."),
+    set("cursor", "blink_stop", "Stop blinking", float(0.0, 86400.0, 5.0), "Seconds without a key after which it stays on. 0 never stops."),
+    set("cursor", "trail", "Cursor trail", int(0, 2000, 50), "Milliseconds a trail follows the cursor when it jumps. 0 turns it off."),
+    set("cursor", "trail_from", "Trail from", int(1, 1000, 1), "Cells the cursor has to jump to leave a trail."),
+];
+const TEXT: &[Setting] = &[
+    set("font", "ligatures", "Ligatures", Kind::Choice(&["off", "cursor", "on"]), "Joins signs such as => if the font can. \"cursor\" takes them apart under the cursor."),
+    set("font", "features", "Font features", Kind::Words, "Such as ss01 cv02=3 -calt"),
+    set("font", "bold", "Bold font", Kind::Text, "Another font for bold text. Empty uses the same family."),
+    set("font", "italic", "Italic font", Kind::Text, "Another font for italic text."),
+    set("font", "bold_italic", "Bold italic font", Kind::Text, "Another font for bold italic text."),
+    set("font", "wide_symbols", "Wide symbols", Kind::Bool, "Icons may use the next cell too when it is empty."),
+    set("font", "cell_width", "Cell width", float(0.5, 3.0, 0.05), "1.1 adds 10% more space between letters."),
+    set("font", "baseline", "Move text", float(-50.0, 50.0, 1.0), "Pixels down, or up if negative."),
+    set("font", "underline_position", "Move underline", float(-50.0, 50.0, 1.0), "Pixels down, or up if negative."),
+    set("font", "underline_thickness", "Underline thickness", float(0.2, 10.0, 0.2), "1.0 is the usual thickness."),
+    set("font", "underline_gaps", "Underline gaps", Kind::Bool, "The line stops where letters such as g cross it."),
+    set("font", "undercurl", "Curly underline", Kind::Choice(&["thin", "thick", "thin-dense", "thick-dense"]), "Look of the wavy line under mistakes."),
+    set("font", "strike_position", "Move strike", float(-50.0, 50.0, 1.0), "Pixels to move the line through struck text."),
+    set("font", "strike_thickness", "Strike thickness", float(0.2, 10.0, 0.2), "1.0 is the usual thickness."),
+    set("font", "box_thickness", "Box thickness", float(0.2, 10.0, 0.2), "Of lines that programs draw boxes with."),
+    set("font", "gamma", "Text weight", float(0.3, 3.0, 0.1), "Above 1.0 text gets heavier, below it lighter."),
+    set("font", "contrast", "Sharper text", float(0.0, 1.0, 0.1), "Strengthens the edges of letters."),
+    set("font", "min_contrast", "Least contrast", float(1.0, 21.0, 0.5), "Changes text colors that are hard to read. 4.5 is easy to read, 1 changes nothing."),
+    set("font", "dim", "Dim text", float(0.0, 1.0, 0.05), "How faint text marked as dim is."),
 ];
 const WINDOW: &[Setting] = &[
     set("window", "tab_bar", "Tab bar", Kind::Choice(&["auto", "always", "never"]), "\"auto\" shows it once there are two tabs."),
     set("window", "tab_buttons", "Tab buttons", Kind::Bool, "An x on every tab closes it, and + opens a new one."),
     set("window", "decorations", "Title bar", Kind::Bool, "The frame your desktop draws around the window."),
+    set("window", "title", "Window title", Kind::Text, "Parts: {title} {index} {program} {dir} {layout} {panes}"),
+    set("window", "start", "New windows", Kind::Choice(&["normal", "maximized", "fullscreen", "remember"]), "\"remember\" opens them where and how the last one was closed."),
     set("window", "columns", "Columns", int(10, 1000, 1), "Width of new windows, in characters."),
     set("window", "rows", "Rows", int(3, 500, 1), "Height of new windows, in lines."),
+    set("window", "resize_in_steps", "Resize in steps", Kind::Bool, "Whole lines and columns only, where the desktop can do that."),
+    set("window", "session", "Session", Kind::Text, "A file with tabs and panes to open at the start; see the README."),
+    set("window", "class", "Window class", Kind::Text, "The name desktops know new windows by, for their rules."),
     set("window", "max_fps", "Frame limit", int(10, 1000, 10), "Most redraws per second. Nothing is drawn while nothing changes."),
+    set("scrollbar", "show", "Scrollbar", Kind::Choice(&["scrolled", "hover", "always", "never"]), "\"scrolled\" shows it above the newest line, and when the mouse is there."),
+    set("scrollbar", "click", "Scrollbar drags", Kind::Bool, "The mouse can move it."),
+    set("scrollbar", "width", "Scrollbar width", int(1, 100, 1), "In pixels."),
+    set("scrollbar", "hover_width", "Width with mouse", int(1, 100, 1), "In pixels, while the mouse is on it."),
+    set("scrollbar", "gap", "Scrollbar gap", int(0, 100, 1), "Pixels between it and the edge."),
+    set("scrollbar", "radius", "Scrollbar corners", int(0, 50, 1), "How round they are."),
+    set("scrollbar", "min_length", "Shortest handle", int(4, 500, 2), "In pixels."),
+    set("scrollbar", "opacity", "Scrollbar opacity", float(0.0, 1.0, 0.1), "Of the handle."),
+    set("scrollbar", "track_opacity", "Track opacity", float(0.0, 1.0, 0.1), "Of what is behind the handle."),
+];
+const TABS: &[Setting] = &[
+    set("tabs", "position", "Tab bar side", Kind::Choice(&["top", "bottom", "left", "right"]), "Where the tab bar is."),
+    set("tabs", "style", "Tab style", Kind::Choice(&["flat", "separator", "powerline", "slant", "round", "fade"]), "Look of the tabs."),
+    set("tabs", "separator", "Tab separator", Kind::Text, "For the style \"separator\"."),
+    set("tabs", "align", "Align tabs", Kind::Choice(&["left", "center", "right"]), "Where tabs are in a bar they don't fill."),
+    set("tabs", "title", "Tab title", Kind::Text, "Parts: {index} {title} {bell} {activity} {progress} {panes} {layout} {program} {dir}"),
+    set("tabs", "active_title", "Active tab title", Kind::Text, "The same for the open tab. Empty uses the one above."),
+    set("tabs", "bell", "Bell sign", Kind::Text, "Stands for {bell} when it rang in a tab."),
+    set("tabs", "activity", "Activity sign", Kind::Text, "Stands for {activity} when something was printed in a tab. Empty is off."),
+    set("tabs", "max_width", "Widest tab", int(7, 200, 1), "In characters."),
+    set("tabs", "side_width", "Side bar width", int(8, 100, 1), "In characters, for a bar on the left or right."),
+    set("tabs", "margin", "Bar margin", int(0, 100, 1), "Characters free at both ends of the bar."),
+    set("tabs", "min_tabs", "Show from", int(1, 100, 1), "Number of tabs from which \"auto\" shows the bar."),
+    set("tabs", "active_bold", "Active bold", Kind::Bool, "Bold text on the open tab."),
+    set("tabs", "active_italic", "Active italic", Kind::Bool, "Italic text on the open tab."),
+    set("tabs", "bold", "Others bold", Kind::Bool, "Bold text on the other tabs."),
+    set("tabs", "italic", "Others italic", Kind::Bool, "Italic text on the other tabs."),
+    set("tabs", "after_close", "After closing", Kind::Choice(&["near", "left", "right", "last"]), "Which tab opens next. \"last\" is the one used before."),
+    set("tabs", "new_at_end", "New tabs last", Kind::Bool, "Otherwise they open beside the current one."),
+    set("panes", "layouts", "Layouts", Kind::Words, "Those ctrl+shift+l goes through, the first for new tabs: splits tall fat grid columns rows stack"),
+    set("panes", "new", "New panes", Kind::Choice(&["after", "before", "first", "last"]), "Where they go if the key gives no direction."),
+    set("panes", "borders", "Pane borders", Kind::Choice(&["between", "all", "none"]), "Lines around panes, when there are several."),
+    set("panes", "border_width", "Border width", int(1, 50, 1), "In pixels."),
+    set("panes", "gap", "Pane gap", int(0, 200, 1), "Pixels between panes and borders."),
+    set("panes", "dim", "Dim other panes", float(0.0, 1.0, 0.05), "How much text fades in panes that are not in use."),
+    set("panes", "titles", "Pane titles", Kind::Bool, "A line above every pane, when there are several."),
+    set("panes", "title", "Pane title", Kind::Text, "Parts: {index} {title} {program} {dir}"),
+    set("panes", "focus_follows_mouse", "Mouse picks pane", Kind::Bool, "Without a click."),
+    set("panes", "resize_step", "Resize step", float(0.01, 0.5, 0.01), "Share of the tab that a key moves an edge by."),
+    set("panes", "main_size", "Main pane size", float(0.1, 0.9, 0.05), "Share of the tab, in the layouts tall and fat."),
+    set("panes", "main_count", "Main panes", int(1, 20, 1), "How many there are in the layouts tall and fat."),
+    set("panes", "mirrored", "Mirror layouts", Kind::Bool, "Puts the main panes of tall and fat on the other side."),
+    set("panes", "letters", "Choosing letters", Kind::Text, "Used to choose panes, links and other text."),
 ];
 const BEHAVIOR: &[Setting] = &[
-    set("scroll", "history", "Scrollback", int(0, 1_000_000, 1000), "Lines kept per tab."),
+    set("scroll", "history", "Scrollback", int(0, 1_000_000, 1000), "Lines kept per pane."),
     set("scroll", "wheel_lines", "Wheel speed", float(0.1, 100.0, 1.0), "Lines per wheel notch."),
+    set("scroll", "touch_speed", "Touchpad speed", float(0.1, 100.0, 0.1), "1.0 follows the fingers."),
+    set("scroll", "on_output", "Jump to output", Kind::Bool, "New output scrolls back down."),
+    set("scroll", "pager", "Pager", Kind::Words, "Program that ctrl+shift+h shows the history with."),
     set("behavior", "copy_on_select", "Copy on select", Kind::Bool, "Selecting also copies to the main clipboard."),
-    set("behavior", "bell", "Bell", Kind::Choice(&["urgent", "none"]), "\"urgent\" flags the window or tab that rang."),
     set("behavior", "confirm_close", "Confirm closing", Kind::Bool, "Ask before closing a tab where a program is running."),
+    set("behavior", "confirm_paste", "Confirm pasting", Kind::Bool, "Ask before pasting several lines or control characters."),
+    set("behavior", "paste_trim", "Trim pastes", Kind::Bool, "Leaves out spaces and line breaks at the end."),
+    set("behavior", "clipboard_read", "Programs read clipboard", Kind::Choice(&["deny", "ask", "allow"]), "Anything in the terminal can ask, also over ssh. \"allow\" gives it all you copied."),
+    set("behavior", "clipboard_write", "Programs copy", Kind::Bool, "Programs may put text on the clipboard."),
+    set("behavior", "notifications", "Notifications", Kind::Bool, "Programs may show messages on the desktop."),
+    set("behavior", "notify_after", "Tell when done", int(0, 86400, 5), "Seconds a command has to run to be announced when it ends out of sight. 0 is off. Needs whish."),
+    set("behavior", "hold", "Keep ended panes", Kind::Bool, "They stay until a key is pressed."),
+    set("behavior", "remote_control", "Remote control", Kind::Bool, "Lets every program in wisp control it with: wisp do ACTION. That includes typing commands."),
+    set("behavior", "term", "TERM", Kind::Text, "What programs take the terminal for. Others than xterm-256color can break them."),
+    set("behavior", "editor", "Config editor", Kind::Text, "Opens the config instead of this menu, such as: nano"),
+    set("bell", "urgent", "Bell flags", Kind::Bool, "Marks the window, tab or pane that rang."),
+    set("bell", "flash", "Bell flashes", float(0.0, 5.0, 0.1), "Seconds the pane lights up. 0 is off."),
+    set("bell", "sound", "Bell sound", Kind::Text, "A sound file to play."),
+    set("bell", "command", "Bell command", Kind::Text, "Runs when the bell rings."),
+    set("mouse", "links", "Links", Kind::Bool, "Ctrl+click opens them."),
+    set("mouse", "link_always", "Show links", Kind::Bool, "Underlines links that programs make, without the mouse on them."),
+    set("mouse", "link_style", "Link underline", Kind::Choice(&["single", "double", "curly", "dotted", "dashed", "none"]), "Its look."),
+    set("mouse", "open_with", "Open links with", Kind::Words, "A program, such as: firefox --private-window"),
+    set("mouse", "link_starts", "Links start with", Kind::Words, "Anything that starts like this is a link."),
+    set("mouse", "not_in_links", "Not in links", Kind::Text, "More characters that end a link."),
+    set("mouse", "word_characters", "Parts of words", Kind::Text, "Characters that a double click takes along, such as : or |"),
+    set("mouse", "click_interval", "Double click", int(50, 5000, 50), "Most milliseconds between the clicks."),
+    set("mouse", "drag_start", "Drag distance", int(0, 100, 1), "Pixels the mouse has to move before it selects."),
+    set("mouse", "trim", "Trim selections", Kind::Bool, "Leaves out spaces at the ends of copied lines."),
+    set("mouse", "hide_typing", "Hide while typing", Kind::Bool, "Hides the mouse pointer."),
+    set("mouse", "hide_after", "Hide pointer after", float(0.0, 3600.0, 1.0), "Seconds without moving it. 0 never hides it."),
+    set("mouse", "pointer", "Pointer", Kind::Choice(&["text", "default", "crosshair", "cell"]), "Its shape over text."),
+    set("mouse", "pointer_grabbed", "Pointer in programs", Kind::Choice(&["text", "default", "crosshair", "cell"]), "Its shape over programs that use the mouse."),
+    set("keyboard", "default_keys", "Default keys", Kind::Bool, "Off leaves only the keys you set."),
+    set("keyboard", "mod", "Key \"mod\"", Kind::Text, "What mod stands for in keys such as mod+t."),
+    set("keyboard", "sequence_timeout", "Sequence time", float(0.0, 60.0, 0.5), "Seconds for the next key of a sequence such as ctrl+a>c. 0 waits."),
     set("images", "enabled", "Images", Kind::Bool, "Let programs show pictures. Try it with: wisp img FILE"),
     set("images", "memory", "Image memory", int(16, 8192, 16), "Megabytes of image data kept per screen."),
 ];
-const COLORS: &[(&str, &str)] = &[("foreground", "Text"), ("background", "Background"), ("cursor", "Cursor"), ("selection", "Selection"), ("accent", "Active tab, messages")];
+const COLORS: &[(&str, &str)] = &[("foreground", "Text"), ("background", "Background"), ("cursor", "Cursor"), ("selection", "Selection"), ("accent", "Active tab, messages"),
+    ("cursor_text", "Text under the cursor"), ("selection_text", "Selected text"), ("url", "Links"), ("bell", "Bell"), ("tab_bar", "Tab bar"), ("tab", "Tab"), ("tab_text", "Tab text"), ("tab_active", "Active tab"), ("tab_active_text", "Active tab text"),
+    ("border", "Pane border"), ("border_active", "Active pane border"), ("border_bell", "Border after bell"), ("scrollbar", "Scrollbar"), ("scrollbar_track", "Scrollbar track"),
+    ("mark1", "Mark 1"), ("mark1_text", "Mark 1 text"), ("mark2", "Mark 2"), ("mark2_text", "Mark 2 text"), ("mark3", "Mark 3"), ("mark3_text", "Mark 3 text")];
 const SHELL: Setting = set("", "shell", "Shell", Kind::Shell, "Program for new tabs. whish is made for wisp and asks before dangerous commands.");
 /// Settings of whish, which has a file of its own. Their sections start with "whish".
 const WHISH: &[Setting] = &[
     set("whish.guard", "level", "Ask before danger", Kind::Choice(&["normal", "strict", "off"]), "Asks before rm, a fork bomb and the like. \"strict\" also asks before replacing files."),
     set("whish.guard", "ask", "Also ask about", Kind::Words, "More commands to ask about. Quote those of several words: 'docker rm' 'kubectl delete'"),
     set("whish.guard", "allow", "Never ask about", Kind::Words, "Commands to run without asking, such as 'git push -f'. The worst are always asked about."),
+    set("whish.guard", "trust", "Trusted on GitHub", Kind::Words, "Accounts whose scripts run without asking, unless there is something dangerous in them."),
     set("whish.prompt", "format", "Prompt", Kind::Text, "Parts: {dir} {path} {user} {host} {git} {venv} {jobs} {time} {status} {symbol} {newline} {red} {bold} {reset}"),
     set("whish.prompt", "symbol", "Prompt symbol", Kind::Text, "Stands for {symbol}. It turns red after a command that failed."),
     set("whish.prompt", "title", "Name tabs", Kind::Bool, "Tabs show the folder or the running command."),
@@ -78,6 +198,7 @@ const WHISH: &[Setting] = &[
     set("whish", "auto_cd", "Go to folders", Kind::Bool, "The name of a folder alone goes there, without cd."),
     set("whish", "greeting", "Greeting", Kind::Text, "Text shown in new tabs."),
     set("whish", "path", "Program folders", Kind::Words, "Searched for programs before those in $PATH."),
+    set("whish", "shared_path", "Share PATH", Kind::Bool, "Also uses the folders that the setup files of bash, zsh and fish add to PATH."),
     set("whish.history", "size", "History", int(0, 1_000_000, 1000), "Commands to remember. 0 turns it off."),
     set("whish.history", "ignore_space", "Space keeps secret", Kind::Bool, "Commands that start with a space are not remembered."),
     set("whish.colors", "command", "Command color", Kind::Ink, INK), set("whish.colors", "error", "Unknown command", Kind::Ink, INK), set("whish.colors", "string", "Quoted text", Kind::Ink, INK),
@@ -85,8 +206,9 @@ const WHISH: &[Setting] = &[
 ];
 const INK: &str = "A name of the theme, like green or bright_black, or a color like #ff8800.";
 const WHISH_CONFIG: &str = include_str!("../assets/whish.toml");
-const PAGES: [&str; 7] = ["Appearance", "Window", "Behavior", "Colors", "Keys", "Environment", "Shell"];
-const SHELL_PAGE: usize = 6;
+const PAGES: [&str; 9] = ["Appearance", "Text", "Window", "Tabs, panes", "Behavior", "Colors", "Keys", "Environment", "Shell"];
+const KEYS_PAGE: usize = 6;
+const SHELL_PAGE: usize = 8;
 const LOGIN: &str = "login shell";
 const OTHER: &str = "another command...";
 
@@ -413,12 +535,14 @@ impl Editor {
     fn rows(&self) -> Vec<Row> {
         match self.page {
             0 => APPEARANCE.iter().copied().map(Row::Setting).collect(),
-            1 => WINDOW.iter().copied().map(Row::Setting).collect(),
-            2 => BEHAVIOR.iter().copied().map(Row::Setting).collect(),
-            3 => COLORS.iter().map(|(k, l)| Row::Color(k.to_string(), l.to_string()))
+            1 => TEXT.iter().copied().map(Row::Setting).collect(),
+            2 => WINDOW.iter().copied().map(Row::Setting).collect(),
+            3 => TABS.iter().copied().map(Row::Setting).collect(),
+            4 => BEHAVIOR.iter().copied().map(Row::Setting).collect(),
+            5 => COLORS.iter().map(|(k, l)| Row::Color(k.to_string(), l.to_string()))
                 .chain(NAMES.iter().map(|n| Row::Color(n.to_string(), n[..1].to_uppercase() + &n[1..])))
                 .chain(NAMES.iter().map(|n| Row::Color(format!("bright_{n}"), format!("Bright {n}")))).collect(),
-            4 => {
+            KEYS_PAGE => {
                 let mut own: Vec<(String, String)> = self.doc.table("keys").into_iter().flat_map(|t| t.iter())
                     .filter_map(|(k, v)| Some((k.to_string(), v.as_value().map(plain)?))).collect();
                 let builtin: Vec<Row> = DEFAULT_KEYS.iter().map(|(k, a)| match own.iter().position(|o| parse_key(&o.0) == parse_key(k)) {
@@ -435,11 +559,22 @@ impl Editor {
         }
     }
 
+    /// A color that follows from others unless it is set.
+    fn extra(&self, key: &str) -> u32 {
+        let t = &self.cfg.theme;
+        let mix = crate::render::mix;
+        t.more.by_name(key).unwrap_or_else(|| match key {
+            "cursor_text" | "mark1_text" | "mark2_text" | "mark3_text" | "tab_active" => t.bg, "tab_active_text" | "border_active" => t.accent,
+            "tab_bar" | "tab" => mix(t.bg, t.fg, 22), "tab_text" => mix(t.bg, t.fg, 150), "border" => mix(t.bg, t.fg, 60), "border_bell" | "mark2" => t.ansi[3], "mark1" => t.ansi[6], "mark3" => t.ansi[5],
+            _ => t.fg,
+        })
+    }
     fn color(&self, key: &str) -> u32 {
         let t = &self.cfg.theme;
         let ansi = |k: &str| NAMES.iter().position(|n| *n == k).unwrap_or(0);
         match key {
             "foreground" => t.fg, "background" => t.bg, "cursor" => t.cursor, "selection" => t.selection, "accent" => t.accent,
+            k if EXTRA.contains(&k) => self.extra(k),
             k => k.strip_prefix("bright_").map_or_else(|| t.ansi[ansi(k)], |k| t.ansi[ansi(k) + 8]),
         }
     }
@@ -488,7 +623,7 @@ impl Editor {
             Row::Alias(..) => ("A short name for a command in whish.".into(), "Enter: change   d: delete   a: add"),
             Row::Add(_) if self.page == SHELL_PAGE && !self.has_whish => ("Get it with: curl -fsSL https://raw.githubusercontent.com/AaronYTDev/whish/main/install.sh | sh".into(), ""),
             Row::Add(_) if self.page == SHELL_PAGE => ("A short name for a command in whish.".into(), "Enter: add"),
-            Row::Add(_) => (if self.page == 4 { "Runs an action, types text or starts a program." } else { "Given to programs in new tabs." }.into(), "Enter: add"),
+            Row::Add(_) => (if self.page == KEYS_PAGE { "Runs an action, types text or starts a program." } else { "Given to programs in new tabs." }.into(), "Enter: add"),
         }
     }
 
@@ -602,15 +737,15 @@ impl Editor {
 
     fn add(&mut self) {
         match self.page {
-            4 => self.text("Key, like ctrl+shift+g or alt+f5", "", Goal::KeyName),
-            5 => self.text("Name of the variable", "", Goal::EnvName),
+            KEYS_PAGE => self.text("Key, like ctrl+shift+g or alt+f5", "", Goal::KeyName),
+            7 => self.text("Name of the variable", "", Goal::EnvName),
             SHELL_PAGE if self.has_whish => self.text("Short name", "", Goal::AliasName),
             _ => {}
         }
     }
 
     fn pick_action(&mut self, key: String, now: &str) {
-        let mut all: Vec<String> = ["send:TEXT", "run:COMMAND", "tab:NUMBER"].iter().map(|s| s.to_string()).collect();
+        let mut all: Vec<String> = ["send:TEXT", "run:COMMAND", "tab:NUMBER", "new_tab:COMMAND", "split_right:COMMAND", "split_down:COMMAND", "theme:NAME", "layout:NAME", "set:KEY=VALUE"].iter().map(|s| s.to_string()).collect();
         all.extend(ACTIONS.iter().map(|s| s.to_string()));
         let own = !now.is_empty() && !all.iter().any(|a| a == now);
         if own { all.insert(0, now.into()); }
@@ -674,9 +809,9 @@ impl Editor {
             }
             Goal::KeyName => {
                 let k = value.trim().to_lowercase();
-                parse_key(&k).ok_or("Write it like ctrl+shift+g, alt+f5 or super+enter")?;
+                parse_keys(&k, "ctrl+shift").ok_or("Write it like ctrl+shift+g, alt+f5, super+enter or ctrl+a>c")?;
                 // Changing a key that exists must not add a second line for it.
-                let known = self.rows().into_iter().find_map(|r| match r { Row::Key(n, a, _) if parse_key(&n) == parse_key(&k) => Some((n, a)), _ => None });
+                let known = self.rows().into_iter().find_map(|r| match r { Row::Key(n, a, _) if parse_keys(&n, "ctrl+shift") == parse_keys(&k, "ctrl+shift") => Some((n, a)), _ => None });
                 let (k, now) = known.unwrap_or((k, String::new()));
                 self.pick_action(k, &now);
             }
@@ -767,13 +902,13 @@ impl Editor {
     /// Handles a key. Returns false to quit.
     fn key(&mut self, k: In) -> bool {
         if self.popup.is_some() { self.popup_key(k); return true; }
-        if self.file().error.is_some() && !matches!(k, In::Tab | In::BackTab | In::Char('1'..='7')) { return !matches!(k, In::Char('q') | In::Esc | In::Ctrl('c')); }
+        if self.file().error.is_some() && !matches!(k, In::Tab | In::BackTab | In::Char('1'..='9')) { return !matches!(k, In::Char('q') | In::Esc | In::Ctrl('c')); }
         let n = self.rows().len();
         match k {
             In::Char('q') | In::Esc | In::Ctrl('c') => return false,
             In::Tab => self.go(self.page + 1),
             In::BackTab => self.go(self.page + PAGES.len() - 1),
-            In::Char(c @ '1'..='7') => self.go(c as usize - '1' as usize),
+            In::Char(c @ '1'..='9') => self.go(c as usize - '1' as usize),
             In::Up | In::Char('k') | In::Wheel(true) => { self.at = self.at.saturating_sub(1); self.note = None; }
             In::Down | In::Char('j') | In::Wheel(false) => { self.at = (self.at + 1).min(n.saturating_sub(1)); self.note = None; }
             In::PageUp => self.at = self.at.saturating_sub(10),
@@ -1034,7 +1169,7 @@ pub fn run(path: &Path, choose_shell: bool) -> i32 {
 mod tests {
     use super::*;
 
-    fn all() -> impl Iterator<Item = &'static Setting> { APPEARANCE.iter().chain(WINDOW).chain(BEHAVIOR).chain([&SHELL]) }
+    fn all() -> impl Iterator<Item = &'static Setting> { APPEARANCE.iter().chain(TEXT).chain(WINDOW).chain(TABS).chain(BEHAVIOR).chain([&SHELL]) }
 
     fn editor(name: &str, text: &str) -> Editor {
         let dir = std::env::temp_dir().join(format!("wisp-test-{}-{name}", std::process::id()));
@@ -1055,7 +1190,9 @@ mod tests {
         let d: DocumentMut = DEFAULT_CONFIG.parse().unwrap();
         for (name, item) in d.iter() {
             let keys: Vec<(&str, &str)> = match item.as_table() { Some(t) => t.iter().map(|(k, _)| (name, k)).collect(), None => vec![("", name)] };
-            for (s, k) in keys { assert!(all().any(|x| (x.section, x.key) == (s, k)), "{s}.{k} is missing from the menu"); }
+            // These hold lists or tables, which are easier to write in the file.
+            let by_hand = [("font", "symbols"), ("window", "transparent"), ("window", "position"), ("keyboard", "remap")];
+            for (s, k) in keys.into_iter().filter(|k| !by_hand.contains(k)) { assert!(all().any(|x| (x.section, x.key) == (s, k)), "{s}.{k} is missing from the menu"); }
         }
         let e = editor("agree", "");
         for s in all().chain(WHISH) { assert!(e.default_of(s).is_some(), "{} is missing from the shipped config", s.key); }
@@ -1100,18 +1237,18 @@ mod tests {
     #[test]
     fn colors_keys_and_variables() {
         let mut e = editor("tables", DEFAULT_CONFIG);
-        send(&mut e, "4j\r\x15123456\r");
+        send(&mut e, "6j\r\x15123456\r");
         assert_eq!(e.color("background"), 0x123456);
         send(&mut e, "r");
         assert_eq!(text(&e), DEFAULT_CONFIG);
-        send(&mut e, "5\rctrl+shift+g\rsend\r");
+        send(&mut e, "7\rctrl+shift+g\rsend\r");
         send(&mut e, "git status\\n\r");
         assert!(text(&e).contains("\"ctrl+shift+g\" = \"send:git status\\n\""), "{}", text(&e));
         send(&mut e, "aCtrl+Shift+C\rsearch\r");
         assert!(text(&e).contains("\"ctrl+shift+c\" = \"search\""));
         send(&mut e, "\x1b[Hjd"); // first own key
         assert!(!text(&e).contains("ctrl+shift+g\" = \"send:git status\\n\"\n\"") );
-        send(&mut e, "6\rMY_VAR\r");
+        send(&mut e, "8\rMY_VAR\r");
         send(&mut e, "a \"b\"\r");
         assert_eq!(e.cfg.env["MY_VAR"], "a \"b\"");
         send(&mut e, "jd");
@@ -1124,7 +1261,7 @@ mod tests {
     #[test]
     fn shell_line_and_sparse_files() {
         let mut e = editor("shell", "# mine\n[font]\nsize = 9\n");
-        send(&mut e, "7\ranother\rfish -l 'a b'\r");
+        send(&mut e, "9\ranother\rfish -l 'a b'\r");
         assert_eq!(e.cfg.shell.as_ref().unwrap(), &["fish", "-l", "a b"]);
         assert_eq!(e.describe(&e.rows()[0]).1, "fish -l 'a b'");
         send(&mut e, "\rlogin\r");
@@ -1135,7 +1272,7 @@ mod tests {
         assert!(!e.whish.path.exists());
         send(&mut e, "1jj\x1b[D");
         assert!(text(&e).contains("# mine\n[font]\nsize = 8.5\n"), "{}", text(&e));
-        send(&mut e, "2jr");
+        send(&mut e, "3jr");
         assert!(!text(&e).contains("tab_buttons"));
         done(e);
         assert!(words("a 'b").is_err());
@@ -1146,7 +1283,7 @@ mod tests {
     fn settings_of_whish() {
         let mut e = editor("whish", DEFAULT_CONFIG);
         let whish = |e: &Editor| std::fs::read_to_string(&e.whish.path).unwrap_or_default();
-        send(&mut e, "7j\x1b[C"); // normal -> strict
+        send(&mut e, "9j\x1b[C"); // normal -> strict
         assert_eq!(whish(&e), WHISH_CONFIG.replace("level = \"normal\" ", "level = \"strict\" "));
         send(&mut e, "j\r'docker rm' rm\r");
         assert!(whish(&e).contains("ask = [\"docker rm\", \"rm\"] "), "{}", whish(&e));
@@ -1158,7 +1295,7 @@ mod tests {
         assert!(whish(&e).contains("ask = [] "));
         send(&mut e, "u");
         assert_eq!(whish(&e), WHISH_CONFIG);
-        send(&mut e, "7agst\rgit status\r");
+        send(&mut e, "9agst\rgit status\r");
         assert!(whish(&e).contains("gst = \"git status\""));
         send(&mut e, "\x1b[Fd");
         assert_eq!(whish(&e), WHISH_CONFIG);
@@ -1176,7 +1313,7 @@ mod tests {
         send(&mut e, "1");
         assert!(!e.draw().contains("mistake"));
         e.has_whish = false;
-        send(&mut e, "7");
+        send(&mut e, "9");
         assert!(e.draw().contains("not installed"));
         done(e);
     }

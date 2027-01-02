@@ -17,32 +17,159 @@ shell = "whish"
 
 [font]
 family = "monospace"       # any installed font; see `fc-list :spacing=mono family`
+bold = ""                  # other fonts for these styles; "" uses the same family
+italic = ""
+bold_italic = ""
 size = 11.0                # points
 line_height = 1.0          # 1.2 = 20% more space between lines
+cell_width = 1.0           # the same between letters
+baseline = 0.0             # pixels to move text down
+ligatures = "off"          # "on" joins signs such as =>, "cursor" takes them apart under the cursor
+features = []              # OpenType features, e.g. ["ss01", "cv02=3", "-calt"]
+symbols = {}               # fonts for certain characters, e.g. { "U+E000-U+F8FF" = "Symbols Nerd Font" }
+wide_symbols = false       # icons may also use the next cell if it is empty
 bold_is_bright = false     # bold text also uses the bright colors
+min_contrast = 1.0         # changes text colors that are harder to read than this; 4.5 is easy to read
+dim = 0.33                 # how faint dim text is
+gamma = 1.0                # above 1.0 text is heavier, below it lighter
+contrast = 0.0             # up to 1.0, strengthens the edges of letters
+underline_position = 0.0   # pixels to move it down
+underline_thickness = 1.0  # times the usual thickness
+underline_gaps = false     # stop the line where letters cross it
+undercurl = "thin"         # "thin", "thick", "thin-dense" or "thick-dense"
+strike_position = 0.0
+strike_thickness = 1.0
+box_thickness = 1.0        # lines that programs draw boxes with
 
 [window]
 columns = 100
 rows = 30
-padding = 8                # pixels around the text
+padding = 8                # pixels around the text; also [top, right, bottom, left]
 opacity = 1.0              # 0.0 to 1.0; only the background becomes see-through
+transparent = []           # background colors of programs that become see-through too
+blur = false               # blur what is behind, where the desktop can do that
 decorations = true         # false hides the title bar
+title = "{title}"          # also {index} {program} {dir} {layout} {panes}
+class = "wisp"             # the name desktops know new windows by
+start = "normal"           # "maximized", "fullscreen", or "remember" the last size and place
+position = []              # where new windows open, e.g. [100, 50]
+resize_in_steps = false    # whole lines and columns only
+session = ""               # a file with tabs and panes to open at the start; see the README
 tab_bar = "auto"           # "auto" (only with 2+ tabs), "always" or "never"
 tab_buttons = true         # x on every tab closes it, + opens a new one
 max_fps = 120
 
+# A picture behind the text, and a small one in a corner.
+[background]
+image = ""                 # PNG, JPEG, GIF or WebP, e.g. "~/Pictures/hills.jpg"
+fit = "cover"              # "cover", "contain", "stretch", "tile", "mirror" or "center"
+tint = 0.0                 # how much of the background color covers it, up to 1.0
+logo = ""
+logo_position = "bottom-right"
+logo_opacity = 0.5
+logo_size = 0.0            # share of the window's shorter side; 0 is its own size
+
 [cursor]
 style = "block"            # "block", "beam" or "underline"
+unfocused = "hollow"       # or "same", "block", "beam", "underline", "none"
+thickness = 1.0            # of the beam and the underline
 blink = false
+blink_interval = 530       # milliseconds
+blink_stop = 0.0           # seconds without a key after which it stops; 0 is never
+trail = 0                  # milliseconds a trail follows a jump of the cursor; 0 is off
+trail_from = 2             # cells it has to jump for that
 
 [scroll]
-history = 10000            # lines kept per tab
+history = 10000            # lines kept per pane
 wheel_lines = 3            # lines per wheel notch
+touch_speed = 1.0          # touchpads
+on_output = false          # new output scrolls back down
+pager = ["less", "-R", "+G"]  # shows the history for Ctrl+Shift+H
+
+[scrollbar]
+show = "scrolled"          # while scrolled up or under the mouse; or "hover", "always", "never"
+click = true               # the mouse can move it
+width = 5
+hover_width = 9
+gap = 1                    # pixels to the edge
+radius = 3
+min_length = 24
+opacity = 0.5
+track_opacity = 0.0
+
+[tabs]
+position = "top"           # "top", "bottom", "left" or "right"
+style = "flat"             # "flat", "separator", "powerline", "slant", "round" or "fade"
+separator = "│"            # for the style "separator"
+align = "left"             # "left", "center" or "right"
+# Parts: {title} {index} {bell} {activity} {progress} {panes} {layout} {program} {dir}
+title = "{bell}{activity}{progress}{index} {title}"
+active_title = ""          # another one for the open tab
+bell = "!"                 # stands for {bell} if it rang in a tab
+activity = ""              # stands for {activity} if something was printed in a tab
+max_width = 28
+side_width = 20            # of a bar on the left or right
+margin = 0                 # free characters at both ends of the bar
+min_tabs = 2               # from how many tabs on "auto" shows the bar
+active_bold = false
+active_italic = false
+bold = false               # the other tabs
+italic = false
+after_close = "near"       # which tab opens next: "near", "left", "right" or "last" (used)
+new_at_end = false
+
+# Several terminals in one tab. Ctrl+Shift+Enter opens one, or use the actions split_left and so on.
+[panes]
+layouts = ["splits", "tall", "fat", "grid", "columns", "rows", "stack"]  # the first is for new tabs
+new = "after"              # where panes go: "after", "before", "first" or "last"
+borders = "between"        # "between", "all" or "none"
+border_width = 1
+gap = 0                    # pixels between panes and borders
+dim = 0.0                  # how much text fades in panes that are not in use, up to 1.0
+titles = false             # a line with a name above every pane
+title = "{index} {title}"
+focus_follows_mouse = false
+resize_step = 0.05         # share of the tab that a key moves an edge by
+main_size = 0.5            # of the main panes in "tall" and "fat"
+main_count = 1
+mirrored = false           # main panes on the right or at the bottom
+letters = "asdfghjklqwertyuiopzxcvbnm1234567890"  # to choose panes, links and text by
+
+[mouse]
+links = true               # Ctrl+click opens links
+link_style = "single"      # underline: "single", "double", "curly", "dotted", "dashed" or "none"
+link_always = false        # underline links that programs make all the time
+link_starts = ["https://", "http://", "mailto:"]
+not_in_links = ""          # more characters that end a link
+open_with = ["xdg-open"]
+word_characters = ""       # characters a double click takes along, e.g. ":|"
+click_interval = 400       # milliseconds for a double click
+drag_start = 0             # pixels before a selection starts
+trim = false               # leave out spaces at the ends of copied lines
+hide_typing = false        # hide the pointer while typing
+hide_after = 0.0           # or after seconds without moving it
+pointer = "text"           # its shape; also "default", "crosshair" and other CSS names
+pointer_grabbed = "text"   # over programs that use the mouse
+
+[bell]
+urgent = true              # mark the window, tab or pane that rang
+flash = 0.0                # seconds the pane lights up
+sound = ""                 # a file to play
+command = ""               # a command to run
 
 [behavior]
 copy_on_select = false     # also copy selections to the main clipboard
-bell = "urgent"            # "urgent" flags the window when unfocused, or "none"
 confirm_close = true       # ask before closing a tab where a program is running
+confirm_paste = false      # ask before pasting several lines or control characters
+paste_trim = false         # leave out spaces and line breaks at the end
+clipboard_read = "deny"    # may programs read the clipboard, also over ssh? "ask" or "allow"
+clipboard_write = true
+notifications = true       # programs may show messages on the desktop (needs notify-send)
+notify_after = 0           # tell when a command out of sight ends after this many seconds; 0 is off
+hold = false               # keep a pane when its program ends, until a key is pressed
+remote_control = false     # lets any program in wisp run `wisp do ACTION`, which can type commands
+term = "xterm-256color"
+editor = ""                # opens this file with a program instead of the menu, e.g. "nano"
 
 [images]
 enabled = true             # show pictures in the terminal; try `wisp img FILE`
@@ -57,19 +184,57 @@ memory = 320               # megabytes of image data kept per screen
 # accent = "#ff8800"       # active tab and messages
 # red = "#ff5555"          # also black green yellow blue magenta cyan white,
 # bright_red = "#ff7777"   # and bright_ versions
+# color208 = "#ff8700"     # any from color16 to color255
+# generate_256 = true      # make those 240 from the theme
+# These follow from the others unless you set them:
+#   cursor_text selection_text url bell scrollbar scrollbar_track
+#   tab_bar tab tab_text tab_active tab_active_text border border_active border_bell
+#   mark1 mark1_text mark2 mark2_text mark3 mark3_text
+
+# Commands to run when something happens. $WISP_EVENT, $WISP_TAB, $WISP_TITLE and $WISP_STATUS tell more.
+# Events: start tab_opened tab_closed focus unfocus title command_done bell
+[hooks]
+# command_done = "echo \"$WISP_TITLE: $WISP_STATUS\" >> ~/commands.log"
 
 # Extra environment variables for the shell.
 [env]
 # EDITOR = "nano"
 
-# "modifier+key" = "action". Modifiers: ctrl, shift, alt, super.
+[keyboard]
+default_keys = true        # false leaves only the keys below
+mod = "ctrl+shift"         # what "mod" stands for, as in "mod+g"
+sequence_timeout = 0.0     # seconds to wait for the next key of a sequence; 0 is forever
+remap = {}                 # modifiers that act as others, e.g. { super = "ctrl" }
+
+# Names for actions of your own. A list runs several.
+[actions]
+# work = ["new_tab:cd ~/src && exec whish", "split_right", "layout:tall"]
+
+# "modifier+key" = "action". Modifiers: ctrl, shift, alt, super, or mod (see above).
+# "ctrl+a>c" is a sequence: first Ctrl+A, then C. ["copy", "scroll_bottom"] runs several actions.
 # These add to the defaults (listed in the README). Use "none" to unbind one.
-# Actions: copy paste paste_selection new_tab close_tab next_tab prev_tab tab:N
-#   move_tab_left move_tab_right new_window zoom_in zoom_out zoom_reset
-#   scroll_up scroll_down page_up page_down scroll_top scroll_bottom clear
-#   search fullscreen next_theme edit_config reload_config none
+# The palette (Ctrl+Shift+P) lists all actions. Those that take something:
 #   send:TEXT  types TEXT into the terminal   run:COMMAND  runs it in the background
+#   new_tab:COMMAND  split:COMMAND  split_right:COMMAND (also _left _up _down)  tab:NUMBER
+#   layout:NAME  theme:NAME  opacity:0.8  set:font.size=14  signal:INT  session:FILE
+#   copy_to:NAME  paste_from:NAME  mode:NAME  mark:1:PATTERN (also 2 and 3)
+#   hint_open:PATTERN  hint_copy:PATTERN  hint_insert:PATTERN
 [keys]
 # "ctrl+shift+g" = "send:git status\n"
 # "ctrl+shift+b" = "run:firefox"
 # "shift+enter" = "send:\u001b\r"
+# "ctrl+a>v" = "split_right"
+# "alt+r" = "mode:resize"
+
+# Keys that only work in a mode. Esc leaves it.
+# [modes.resize]
+# "left" = "resize_left"
+# "right" = "resize_right"
+
+# Buttons: left middle right back forward wheel_up wheel_down, after modifiers, double or triple.
+# Programs that use the mouse come first, unless Shift is held.
+# Useful: open_link paste_selection extend_selection select_output palette
+[mouse_keys]
+# "right" = "extend_selection"
+# "ctrl+wheel_up" = "zoom_in"
+# "ctrl+wheel_down" = "zoom_out"

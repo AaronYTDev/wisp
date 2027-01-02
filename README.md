@@ -59,7 +59,23 @@ Serpantinum. The theme list shows this theme once Serpantinum has made its color
 "ctrl+shift+g" = "send:git status\n"   # type something
 "ctrl+shift+b" = "run:firefox"         # start something
 "f11" = "none"                         # unbind
+"ctrl+a>v" = "split_right"             # Ctrl+A, then V
+"ctrl+shift+s" = ["select_all", "copy"] # several actions
+"alt+r" = "mode:resize"                # keys that work until Esc is pressed
+
+[modes.resize]
+"left" = "resize_left"
+"right" = "resize_right"
+
+[mouse_keys]
+"right" = "extend_selection"
+"ctrl+wheel_up" = "zoom_in"
 ```
+
+Ctrl+Shift+P lists all actions with their keys. The settings cover much more: a picture or logo behind
+the text, ligatures and font features, fonts for icons, a cursor trail, the scrollbar, the look and place
+of the tab bar, what links are and what opens them, marked words, sounds, and commands to run on events
+(`[hooks]`).
 
 ## Shell
 
@@ -89,7 +105,48 @@ protocol work too. Wisp adds a few things to that protocol: see [PROTOCOL.md](PR
 
 Click `x` to close a tab and `+` to open one. Drag tabs to reorder them, middle-click to close, scroll
 over the bar to switch. A `!` marks a tab whose bell rang. Closing a tab where a program is still
-running has to be repeated (`confirm_close` in the config turns that off).
+running has to be repeated (`confirm_close` in the config turns that off). Double-click a tab to name it.
+
+## Panes
+
+![Three panes and the list of actions](docs/panes.png)
+
+Ctrl+Shift+Enter opens another terminal in the same tab; the actions `split_left`, `split_right`,
+`split_up` and `split_down` choose a side. Ctrl+Shift+L goes through the layouts: free splits, `tall`,
+`fat`, `grid`, `columns`, `rows`, and `stack`, which shows one at a time.
+
+A session file opens tabs and panes at the start. Put it beside the config and set `session = "work.toml"`
+under `[window]`:
+
+```toml
+[[tab]]
+title = "site"
+layout = "tall"
+[[tab.pane]]
+dir = "~/site"
+[[tab.pane]]
+run = "npm start"
+split = "right"
+
+[[tab]]
+run = "htop"
+```
+
+## Shell marks and remote control
+
+whish tells wisp where prompts and output are. So you can jump between prompts, open or copy the output
+of the last command, and be told when a long command ends (`notify_after`). Other shells can do the same
+by printing the OSC 133 sequences in their prompt.
+
+With `remote_control = true` under `[behavior]`, programs inside wisp can control it:
+
+```sh
+wisp do split_right:htop          # any action, or several
+wisp do list                      # tabs and panes
+wisp do @3 'send:hello'           # in pane 3
+```
+
+It is off by default because actions can type commands, so anything running in wisp could too.
 
 ## Default keys
 
@@ -99,6 +156,14 @@ running has to be repeated (`confirm_close` in the config turns that off).
 | Ctrl+Shift+T / W / N | new tab / close tab / new window |
 | Ctrl+Tab, Ctrl+Shift+Tab, Alt+1..9 | switch tabs |
 | Ctrl+Shift+PageUp / PageDown | move tab |
+| Ctrl+Shift+Enter / X | new pane / close pane |
+| Alt+Shift+arrows, Ctrl+Shift+] / [ | switch panes |
+| Ctrl+Shift+L / Z | next layout / show only this pane |
+| Ctrl+Shift+P | all actions |
+| Ctrl+Shift+E | open a link by typing its letters |
+| Ctrl+Shift+U | type a character by its number |
+| Ctrl+Shift+, / . | previous / next prompt |
+| Ctrl+Shift+H / G | history / last output in a pager |
 | Ctrl+Plus / Minus / 0 | zoom |
 | Ctrl+Shift+F | search the scrollback |
 | Shift+PageUp / PageDown / Home / End | scroll |
@@ -114,7 +179,9 @@ selection. Ctrl+click opens a link. Hold Shift to select inside programs that us
 
 | File | Job |
 |---|---|
-| `src/app.rs` | window, tabs, events |
+| `src/app.rs`, `src/app/` | window, tabs, panes, events, actions, drawing, mouse, remote control |
+| `src/layout.rs`, `src/popup.rs` | where panes and tabs go; search, the action list and other popups |
+| `src/text.rs` | text with its colors, prompts and the output of commands |
 | `src/pty.rs` | reads program output, separates image commands, moves images with the text |
 | `src/gfx.rs`, `src/decode.rs` | the graphics protocol; decoding and scaling on other threads |
 | `src/render.rs` | draws only the rows that changed, on the CPU |
@@ -126,7 +193,7 @@ selection. Ctrl+click opens a link. Hold Shift to select inside programs that us
 Tests: `cargo test`. `FUZZ=4000 cargo test hostile` sends more random image commands than usual.
 
 Escape sequences and scrollback are handled by the `alacritty_terminal` library.
-Kitty's keyboard protocol is supported. Not supported: ligatures, split panes, Sixel images. X11 by default (works on Wayland through
+Kitty's keyboard protocol is supported. Not supported: Sixel images, shaders. X11 by default (works on Wayland through
 XWayland); `./install.sh --source --features wayland` builds native Wayland support.
 
 ## License

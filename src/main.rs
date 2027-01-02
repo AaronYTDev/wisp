@@ -8,8 +8,11 @@ mod font;
 mod gfx;
 mod img;
 mod input;
+mod layout;
+mod popup;
 mod pty;
 mod render;
+mod text;
 mod tty;
 mod tui;
 
@@ -21,6 +24,7 @@ Usage: wisp [options] [-e command [args...]]
        wisp config             change settings in the terminal
        wisp shell [COMMAND...] choose the shell for new tabs, from a list or by name
        wisp img FILE...        show images in the terminal
+       wisp do ACTION...       control the wisp this runs in, if its config allows that
 
   -e, --command CMD...     run a command instead of the shell (must be last)
   -d, --directory DIR      start in DIR
@@ -79,6 +83,7 @@ fn main() {
                 args.command = Some(cmd);
             }
             "img" => std::process::exit(img::run(it)),
+            "do" => std::process::exit(app::ask(&it.collect::<Vec<_>>())),
             "config" => settings = true,
             "shell" => shell = Some(it.by_ref().collect::<Vec<_>>()),
             _ => fail(&format!("unknown option {a:?}, try --help")),

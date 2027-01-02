@@ -177,13 +177,13 @@ pub fn mouse(button: u8, motion: bool, pressed: bool, col: usize, row: usize, mo
 }
 
 /// Finds a web link covering character `at`, as inclusive character indexes.
-pub fn find_url(text: &[char], at: usize) -> Option<(usize, usize)> {
-    let stop = |c: char| c.is_whitespace() || c.is_control() || "<>\"'`{}|\\^│".contains(c);
+pub fn find_url(text: &[char], at: usize, starts: &[String], not: &str) -> Option<(usize, usize)> {
+    let stop = |c: char| c.is_whitespace() || c.is_control() || "<>\"'`{}|\\^│".contains(c) || not.contains(c);
     if at >= text.len() || stop(text[at]) { return None; }
     let from = (0..at).rev().take_while(|&i| !stop(text[i])).last().unwrap_or(at);
     let mut to = (at..text.len()).take_while(|&i| !stop(text[i])).last()?;
     let start = (from..=at).rev().find(|&i| {
-        ["https://", "http://", "mailto:"].iter().any(|p| p.chars().enumerate().all(|(k, c)| text.get(i + k) == Some(&c)))
+        starts.iter().any(|p| p.chars().enumerate().all(|(k, c)| text.get(i + k) == Some(&c)))
     })?;
     // Trailing punctuation and unmatched closing brackets belong to the sentence, not the link.
     loop {
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn urls() {
-        let f = |s: &str, at| { let t: Vec<char> = s.chars().collect(); find_url(&t, at).map(|(a, b)| t[a..=b].iter().collect::<String>()) };
+        let f = |s: &str, at| { let t: Vec<char> = s.chars().collect(); find_url(&t, at, &["https://", "http://"].map(String::from), "").map(|(a, b)| t[a..=b].iter().collect::<String>()) };
         assert_eq!(f("see (https://a.io/x_(y)).", 10).as_deref(), Some("https://a.io/x_(y)"));
         assert_eq!(f("go http://b.c, ok", 5).as_deref(), Some("http://b.c"));
         assert_eq!(f("nothing here", 3), None);

@@ -28,6 +28,40 @@ const END_SYNC: &[u8] = b"\x1b[?2026l";
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 const SYNC_LIMIT: usize = 64 << 20;
 const APC_LIMIT: usize = 360 << 20;
+/// Longest notification or mark. Longer ones go to the terminal, which ignores them.
+const OSC_LIMIT: usize = 4096;
+/// Marks text that belongs to a shell's prompt or to the command typed at it.
+pub const PROMPT: &str = "wisp-prompt";
+pub const COMMAND: &str = "wisp-command";
+
+/// What a program tells wisp itself.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Notice {
+    /// The shell waits for a command, or starts one, or one ended with this status.
+    Prompt, Started, Done(Option<i32>),
+    Message(String, String),
+    /// Percent of some work, or `None` once it is over.
+    Progress(Option<u8>),
+}
+pub trait Host: EventListener { fn notice(&self, _: Notice) {} }
+
+enum Item { Image(Request), Osc(Vec<u8>) }
+
+/// What an `ESC ]` at the start of `data` is: not for wisp, not complete, or for wisp with its length.
+enum Osc { Other, Partial, Ours(usize) }
+fn osc(data: &[u8]) -> Osc {
+    let digits = data[2..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 3 { return Osc::Other; }
+    if data.len() == 2 + digits { return Osc::Partial; }
+    if data[2 + digits] != b';' || ![&b"9"[..], b"133", b"777"].contains(&&data[2..2 + digits]) { return Osc::Other; }
+    match data[2..].iter().position(|b| *b < 0x20) {
+        Some(i) if data[2 + i] == 7 => Osc::Ours(3 + i),
+        Some(i) if data[2 + i] == 0x1b => match data.get(3 + i) { Some(b'\\') => Osc::Ours(4 + i), Some(_) => Osc::Other, None => Osc::Partial },
+        Some(_) => Osc::Other,
+        None if data.len() > OSC_LIMIT => Osc::Other,
+        None => Osc::Partial,
+    }
+}
 
 pub enum Msg { Input(Cow<'static, [u8]>), Resize(WindowSize), Shutdown }
 
@@ -47,8 +81,8 @@ pub fn lock(g: &Mutex<Graphics>) -> MutexGuard<'_, Graphics> { g.lock().unwrap_o
 #[derive(Default)]
 struct Batch {
     text: Vec<u8>,
-    /// Image commands, each with the length of the text that comes before it.
-    images: Vec<(usize, Request)>,
+    /// What is not text, each with the length of the text that comes before it.
+    items: Vec<(usize, Item)>,
 }
 
 /// Separates image commands and synchronized updates from ordinary output.
@@ -111,7 +145,7 @@ impl Splitter {
     /// Returns the bytes used, and whether it stopped after the start of a synchronized update.
     fn split(&mut self, data: &[u8], out: &mut Batch, keep_tail: bool) -> (usize, bool) {
         let mut at = 0;
-        let (mut apc, mut sync) = (None, None);
+        let (mut apc, mut sync, mut note) = (None, None, None);
         loop {
             if self.apc.is_some() {
                 match self.string(&data[at..], out) {
@@ -122,8 +156,20 @@ impl Splitter {
             let find = |cached: Option<usize>, needle: &[u8]| cached.filter(|p| *p >= at)
                 .unwrap_or_else(|| memmem::find(&data[at..], needle).map_or(usize::MAX, |i| at + i));
             let (a, s) = (find(apc, b"\x1b_"), find(sync, BEGIN_SYNC));
-            (apc, sync) = (Some(a), Some(s));
-            if a < s {
+            let o = find(note, b"\x1b]");
+            (apc, sync, note) = (Some(a), Some(s), Some(o));
+            if o < a && o < s {
+                let n = match osc(&data[o..]) {
+                    Osc::Ours(n) => n,
+                    Osc::Partial if keep_tail => { out.text.extend_from_slice(&data[at..o]); return (o, false); }
+                    _ => { out.text.extend_from_slice(&data[at..o + 2]); at = o + 2; continue; }
+                };
+                out.text.extend_from_slice(&data[at..o]);
+                // Cancels a sequence that was not complete, as the string itself would.
+                out.text.extend_from_slice(b"\x1b\\");
+                out.items.push((out.text.len(), Item::Osc(data[o + 2..o + n].iter().copied().take_while(|b| *b >= 0x20).collect())));
+                at = o + n;
+            } else if a < s {
                 out.text.extend_from_slice(&data[at..a]);
                 self.apc = Some(vec![]);
                 at = a + 2;
@@ -165,7 +211,7 @@ impl Splitter {
 
     fn finish(&mut self, out: &mut Batch) -> Option<()> {
         let body = self.apc.take()?;
-        if let Some(b'G') = body.first() && let Some(r) = self.loader.feed(&body[1..]) { out.images.push((out.text.len(), r)); }
+        if let Some(b'G') = body.first() && let Some(r) = self.loader.feed(&body[1..]) { out.items.push((out.text.len(), Item::Image(r))); }
         // Leaves the parser as a real string would: any sequence before it is cancelled.
         out.text.extend_from_slice(b"\x1b\\");
         Some(())
@@ -189,7 +235,7 @@ impl Timeout for NoSync {
 // ---- Keeping images in step with the text -----------------------------------------------------
 
 /// Passes everything on to the terminal, and moves images whenever text moves.
-pub struct Screen<'a, T: EventListener> {
+pub struct Screen<'a, T: Host> {
     term: &'a mut Term<T>,
     gfx: &'a mut Graphics,
     listener: &'a T,
@@ -201,7 +247,7 @@ macro_rules! delegate { ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
     $(#[inline(always)] fn $name(&mut self, $($arg: $ty),*) { Handler::$name(self.term, $($arg),*) })*
 } }
 
-impl<'a, T: EventListener> Screen<'a, T> {
+impl<'a, T: Host> Screen<'a, T> {
     pub fn new(term: &'a mut Term<T>, gfx: &'a mut Graphics, listener: &'a T) -> Self {
         let live = !gfx.is_empty();
         Screen { term, gfx, listener, live }
@@ -214,6 +260,32 @@ impl<'a, T: EventListener> Screen<'a, T> {
         let (top, bottom) = self.gfx.region();
         let (rows, history) = (self.rows(), self.history());
         self.gfx.scrolled_up(top, bottom, (n as i32).min(bottom - top), rows, history);
+    }
+
+    fn item(&mut self, i: Item) {
+        match i {
+            Item::Image(r) => if let Some(reply) = self.image(r) { self.listener.send_event(Event::PtyWrite(reply)); },
+            Item::Osc(b) => self.osc(&String::from_utf8_lossy(&b)),
+        }
+    }
+
+    fn osc(&mut self, s: &str) {
+        let (kind, rest) = s.split_once(';').unwrap_or((s, ""));
+        let mut part = rest.splitn(3, ';');
+        let (a, b, c) = (part.next().unwrap_or(""), part.next(), part.next());
+        match (kind, a) {
+            // The marks travel with the cells, so they stay right when text scrolls or wraps anew.
+            ("133", "A" | "N" | "P") => { self.term.set_hyperlink(Some(Hyperlink { id: Some(PROMPT.into()), uri: String::new() })); self.listener.notice(Notice::Prompt); }
+            ("133", "B" | "I") => self.term.set_hyperlink(Some(Hyperlink { id: Some(COMMAND.into()), uri: String::new() })),
+            ("133", "C") => { self.term.set_hyperlink(None); self.listener.notice(Notice::Started); }
+            ("133", "D") => { self.term.set_hyperlink(None); self.listener.notice(Notice::Done(b.and_then(|s| s.parse().ok()))); }
+            ("9", "4") if b.is_some() => self.listener.notice(Notice::Progress(match b { Some("1" | "2" | "4") => c.and_then(|c| c.parse().ok()).map(|n: u8| n.min(100)), Some("3") => Some(0), _ => None })),
+            // Folders and other things some programs report this way.
+            ("9", n) if b.is_some() && n.parse::<u8>().is_ok() => {}
+            ("9", _) => self.listener.notice(Notice::Message(String::new(), rest.into())),
+            ("777", "notify") => self.listener.notice(Notice::Message(b.unwrap_or("").into(), c.unwrap_or("").into())),
+            _ => {}
+        }
     }
 
     pub fn image(&mut self, r: Request) -> Option<String> {
@@ -243,7 +315,7 @@ impl<'a, T: EventListener> Screen<'a, T> {
     }
 }
 
-impl<T: EventListener> Handler for Screen<'_, T> {
+impl<T: Host> Handler for Screen<'_, T> {
     #[inline(always)]
     fn input(&mut self, c: char) {
         if self.live && self.term.mode().contains(TermMode::LINE_WRAP) {
@@ -384,7 +456,7 @@ impl<T: EventListener> Handler for Screen<'_, T> {
     }
 }
 
-impl<T: EventListener> Screen<'_, T> {
+impl<T: Host> Screen<'_, T> {
     fn private_mode(&mut self, mode: PrivateMode, on: bool) {
         let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         let swaps = matches!(mode, PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor)) && alt != on;
@@ -398,7 +470,7 @@ impl<T: EventListener> Screen<'_, T> {
 
 // ---- The thread -------------------------------------------------------------------------------
 
-struct Reader<T: EventListener> {
+struct Reader<T: Host> {
     term: Arc<FairMutex<Term<T>>>,
     gfx: Arc<Mutex<Graphics>>,
     listener: T,
@@ -406,17 +478,17 @@ struct Reader<T: EventListener> {
     split: Splitter,
 }
 
-impl<T: EventListener> Reader<T> {
+impl<T: Host> Reader<T> {
     fn apply(&mut self, b: Batch) {
-        if b.text.is_empty() && b.images.is_empty() { return; }
+        if b.text.is_empty() && b.items.is_empty() { return; }
         let mut term = self.term.lock();
         let mut gfx = lock(&self.gfx);
         let mut screen = Screen::new(&mut term, &mut gfx, &self.listener);
         let mut at = 0;
-        for (pos, r) in b.images {
+        for (pos, i) in b.items {
             self.parser.advance(&mut screen, &b.text[at..pos]);
             at = pos;
-            if let Some(reply) = screen.image(r) { self.listener.send_event(Event::PtyWrite(reply)); }
+            screen.item(i);
         }
         self.parser.advance(&mut screen, &b.text[at..]);
         drop(gfx);
@@ -444,7 +516,7 @@ impl<T: EventListener> Reader<T> {
     }
 }
 
-pub fn spawn<T: EventListener + Send + 'static>(mut pty: Pty, term: Arc<FairMutex<Term<T>>>, gfx: Arc<Mutex<Graphics>>, listener: T) -> io::Result<PtySender> {
+pub fn spawn<T: Host + Send + 'static>(mut pty: Pty, term: Arc<FairMutex<Term<T>>>, gfx: Arc<Mutex<Graphics>>, listener: T) -> io::Result<PtySender> {
     let poller = Arc::new(Poller::new()?);
     let (tx, rx): (_, Receiver<Msg>) = mpsc::channel();
     let sender = PtySender { tx, poller: poller.clone() };
@@ -453,7 +525,7 @@ pub fn spawn<T: EventListener + Send + 'static>(mut pty: Pty, term: Arc<FairMute
     unsafe { pty.register(&poller, interest, PollMode::Level)?; }
     std::thread::Builder::new().name("pty".into()).spawn(move || {
         let mut reader = Reader { term, gfx, listener, parser: Processor::new(), split: Splitter::default() };
-        let (mut buf, mut kept) = (vec![0; BATCH + BEGIN_SYNC.len()], 0);
+        let (mut buf, mut kept) = (vec![0; BATCH + OSC_LIMIT + 64], 0);
         let (mut out, mut sent) = (vec![], 0);
         let mut events = Events::new();
         'main: loop {
@@ -514,6 +586,7 @@ mod tests {
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::Config;
     use alacritty_terminal::term::test::TermSize;
+    impl Host for VoidListener {}
 
     /// Feeds chunks the way the thread does. Returns the text and where images were found.
     fn split(chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
@@ -523,15 +596,15 @@ mod tests {
             let n = s.feed(&buf, &mut b);
             buf.drain(..n);
         }
-        (b.text, b.images.iter().map(|i| i.0).collect())
+        (b.text, b.items.iter().map(|i| i.0).collect())
     }
 
     #[test]
     fn splitting_does_not_depend_on_chunks() {
-        let input = b"ab\x1b[1mc\x1b_Ga=d\x1b\\d\x1b_other\x1b\\e\x1b[?2026hf\x1b_Ga=p,i=1\x1b\\g\x1b[?2026l\x1b_Gx\x1b[31mh\x1b_Gq\x18i\x1b[?2026h\x1b[?2026hj\x1b[?2026l\xc3\xa9\x1b[?20";
+        let input = b"ab\x1b[1mc\x1b_Ga=d\x1b\\d\x1b_other\x1b\\e\x1b[?2026hf\x1b_Ga=p,i=1\x1b\\g\x1b[?2026l\x1b_Gx\x1b[31mh\x1b_Gq\x18i\x1b[?2026h\x1b[?2026hj\x1b[?2026l\x1b]0;t\x07\x1b]133;A\x07$\x1b]9;hi\x1b\\\x1b]133\x1b[1m\xc3\xa9\x1b[?20";
         let whole = split(&[input]);
-        assert_eq!(whole.0.escape_ascii().to_string(), "ab\\x1b[1mc\\x1b\\\\d\\x1b\\\\ef\\x1b\\\\g\\x1b[31mhij\\xc3\\xa9");
-        assert_eq!(whole.1.len(), 2);
+        assert_eq!(whole.0.escape_ascii().to_string(), "ab\\x1b[1mc\\x1b\\\\d\\x1b\\\\ef\\x1b\\\\g\\x1b[31mhij\\x1b]0;t\\x07\\x1b\\\\$\\x1b\\\\\\x1b]133\\x1b[1m\\xc3\\xa9");
+        assert_eq!(whole.1.len(), 4);
         for i in 0..input.len() {
             for j in i..input.len() { assert_eq!(split(&[&input[..i], &input[i..j], &input[j..]]), whole, "{i} {j}"); }
         }
@@ -552,7 +625,7 @@ mod tests {
             self.split.feed(s.as_bytes(), &mut b);
             let mut screen = Screen::new(&mut self.term, &mut self.gfx, &VoidListener);
             let mut at = 0;
-            for (pos, r) in b.images { self.parser.advance(&mut screen, &b.text[at..pos]); at = pos; screen.image(r); }
+            for (pos, i) in b.items { self.parser.advance(&mut screen, &b.text[at..pos]); at = pos; screen.item(i); }
             self.parser.advance(&mut screen, &b.text[at..]);
             self
         }
@@ -644,9 +717,9 @@ mod tests {
         assert_eq!(r.cursor(), (0, 0));
         r.feed("x\x1b[38;2;0;1;44m\u{10eeee}\u{305}\u{10eeee}\u{10eeee}\r\n\u{10eeee}\u{30d}\u{30d}\u{10eeee}\x1b[m");
         let (cfg, _) = config::Config::load(std::path::Path::new("/nonexistent"), &[]).unwrap();
-        let pal = render::Palette::new(&cfg.theme, 1.0, false);
+        let pal = render::Palette::new(&cfg);
         let mut cells = vec![];
-        let f = render::snapshot(&r.term, &pal, &render::View { focused: true, cursor_visible: true, link: None }, &mut cells);
+        let f = render::snapshot(&r.term, &pal, &mut render::View { focused: true, cursor_visible: true, link: None, link_flags: alacritty_terminal::term::cell::Flags::empty(), show_links: false, unfocused: crate::config::Unfocused::Hollow, marks: &mut [], fade: 0, flash: None }, &mut cells);
         let run = |row, col, n, prow, pcol| crate::gfx::Run { row, col, n, id: 300, pid: 0, prow, pcol };
         assert_eq!(f.runs, [run(0, 1, 3, 0, 0), run(1, 0, 2, 1, 1)]);
         assert!(cells.iter().all(|c| c.c != '\u{10eeee}'));
@@ -662,7 +735,8 @@ mod tests {
             let mut rnd = |n: u64| { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state % n };
             let mut r = Rig::new(2 + rnd(40) as usize, 1 + rnd(20) as usize, rnd(30) as usize);
             for _ in 0..120 {
-                let s = match rnd(14) {
+                let s = match rnd(15) {
+                    7 => ["\x1b]133;A\x07", "\x1b]133;B\x07", "\x1b]133;C\x07", "\x1b]133;D;1\x07", "\x1b]9;4;1;50\x07"][rnd(5) as usize].into(),
                     0 => { r.resize(2 + rnd(60) as usize, 1 + rnd(30) as usize); continue; }
                     1 => format!("\x1b[{};{}r", rnd(30), rnd(30)),
                     2 => format!("\x1b[{};{}H", rnd(30), rnd(60)),
@@ -692,7 +766,7 @@ mod tests {
                 let runs = [crate::gfx::Run { row: rnd(rows as u64) as i32, col: 0, n: 2, id: rnd(5) as u32, pid: 0, prow: rnd(4) as i32, pcol: rnd(296) as i32 }];
                 let (draws, _) = r.gfx.collect(offset, rows, cols, &runs);
                 let mut px = vec![0u32; (cols * rows * 200) as usize];
-                let mut canvas = crate::render::Canvas { px: &mut px, w: cols as usize * 10, h: rows as usize * 20 };
+                let mut canvas = crate::render::Canvas { px: &mut px, w: cols as usize * 10, h: rows as usize * 20, clip: (0, cols as usize * 10), clear: 0, back: None, thick: 1.0 };
                 for d in &draws { for row in 0..rows { if d.covers(row, 20) { canvas.image(d, (0, 0), (row as usize * 20, row as usize * 20 + 20), (d.cols.0 * 10, d.cols.1 * 10)); } } }
             }
         }

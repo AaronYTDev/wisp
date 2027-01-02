@@ -39,7 +39,7 @@ fn arms(c: char) -> Option<[u8; 4]> {
 }
 
 pub fn draw(c: char, w: usize, h: usize, baseline: i32, stroke: usize) -> Option<Glyph> {
-    if !matches!(c, '\u{2500}'..='\u{259f}' | '\u{e0b0}' | '\u{e0b2}') { return None; }
+    if !matches!(c, '\u{2500}'..='\u{259f}' | '\u{e0b0}'..='\u{e0b2}' | '\u{e0b4}' | '\u{e0b6}' | '\u{e0b8}' | '\u{e0ba}' | '\u{e0bc}' | '\u{e0be}') { return None; }
     let mut m = Mask { w, h, px: vec![0; w * h] };
     let (fw, fh, n) = (w as f32, h as f32, c as usize);
     let eighth = |size: usize, k: usize| (size * k + 4) / 8;
@@ -66,6 +66,20 @@ pub fn draw(c: char, w: usize, h: usize, baseline: i32, stroke: usize) -> Option
         }
         '\u{e0b0}' => m.shade(|x, y| fw * (1.0 - (2.0 * y / fh - 1.0).abs()) - x + 0.5),
         '\u{e0b2}' => m.shade(|x, y| fw * (1.0 - (2.0 * y / fh - 1.0).abs()) - (fw - x) + 0.5),
+        '\u{e0b1}' => m.shade(|x, y| {
+            let edge = (fw - 1.0) * (1.0 - (2.0 * y / fh - 1.0).abs());
+            0.5 + stroke as f32 / 2.0 - (x - edge).abs() * (fh / 2.0) / fw.hypot(fh / 2.0)
+        }),
+        // Half circles and corners, as tab bars and prompts use them.
+        '\u{e0b4}' | '\u{e0b6}' => m.shade(|x, y| {
+            let x = if c == '\u{e0b4}' { x } else { fw - x };
+            let (dx, dy) = (x / fw, 2.0 * y / fh - 1.0);
+            (1.0 - dx.hypot(dy)) * fw.min(fh / 2.0) + 0.5
+        }),
+        '\u{e0b8}' => m.shade(|x, y| fw * y / fh - x + 0.5),
+        '\u{e0ba}' => m.shade(|x, y| x - fw * (1.0 - y / fh) + 0.5),
+        '\u{e0bc}' => m.shade(|x, y| fw * (1.0 - y / fh) - x + 0.5),
+        '\u{e0be}' => m.shade(|x, y| x - fw * y / fh + 0.5),
         '╭' | '╮' | '╯' | '╰' => {
             let (right, down) = (matches!(c, '╭' | '╰'), matches!(c, '╭' | '╮'));
             // Same line centers as the straight pieces, so the joins are exact.

@@ -1,6 +1,6 @@
 //! CPU renderer. The terminal is copied into a flat cell buffer, compared with the previous
 //! frame, and only rows that changed are repainted and sent to the display.
-use crate::config::Theme;
+use crate::config::{Ligatures, Theme, Unfocused, contrast};
 use crate::diacritics::DIACRITICS;
 use crate::font::{BOLD, Fonts, Glyph, ITALIC};
 use crate::gfx::{Draw, Run};
@@ -8,6 +8,7 @@ use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{Term, color::Colors};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 
@@ -25,7 +26,12 @@ pub struct Cell {
     pub cursor: CursorShape,
 }
 
-pub struct Palette { pub colors: [u32; 269], pub theme: Theme, alpha: u32, bold_is_bright: bool }
+pub struct Palette {
+    pub colors: [u32; 269], pub theme: Theme, pub alpha: u32, bold_is_bright: bool, dim: u32, min_contrast: f32,
+    /// Backgrounds that are see-through like the default one.
+    transparent: Vec<u32>,
+    readable: std::cell::RefCell<std::collections::HashMap<(u32, u32), u32>>,
+}
 
 pub fn mix(a: u32, b: u32, t: u32) -> u32 {
     let ch = |s: u32| (((a >> s) & 255) * (255 - t) + ((b >> s) & 255) * t + 127) / 255 << s;
@@ -33,19 +39,33 @@ pub fn mix(a: u32, b: u32, t: u32) -> u32 {
 }
 
 impl Palette {
-    pub fn new(theme: &Theme, opacity: f32, bold_is_bright: bool) -> Self {
+    pub fn new(cfg: &crate::config::Config) -> Self {
+        let (theme, dim) = (&cfg.theme, (cfg.dim * 255.0) as u32);
         let mut p = [0u32; 269];
         p[..16].copy_from_slice(&theme.ansi);
         let step = |v: u32| if v == 0 { 0 } else { 55 + v * 40 };
         for i in 0..216u32 { p[16 + i as usize] = step(i / 36) << 16 | step(i / 6 % 6) << 8 | step(i % 6); }
         for i in 0..24u32 { p[232 + i as usize] = (8 + i * 10) * 0x010101; }
+        if theme.more.generate { generate(theme, &mut p); }
+        for (i, c) in &theme.more.indexed { p[*i as usize] = *c; }
         p[NamedColor::Foreground as usize] = theme.fg;
         p[NamedColor::Background as usize] = theme.bg;
         p[NamedColor::Cursor as usize] = theme.cursor;
-        for i in 0..8 { p[NamedColor::DimBlack as usize + i] = mix(theme.ansi[i], theme.bg, 85); }
+        for i in 0..8 { p[NamedColor::DimBlack as usize + i] = mix(theme.ansi[i], theme.bg, dim); }
         p[NamedColor::BrightForeground as usize] = theme.fg;
-        p[NamedColor::DimForeground as usize] = mix(theme.fg, theme.bg, 85);
-        Palette { colors: p, theme: theme.clone(), alpha: (opacity * 255.0).round() as u32, bold_is_bright }
+        p[NamedColor::DimForeground as usize] = mix(theme.fg, theme.bg, dim);
+        Palette { colors: p, theme: theme.clone(), alpha: (cfg.opacity * 255.0).round() as u32, bold_is_bright: cfg.bold_is_bright, dim, min_contrast: cfg.min_contrast, transparent: cfg.transparent.clone(), readable: Default::default() }
+    }
+
+    /// Moves `fg` toward white or black until it stands out enough from `bg`.
+    fn readable(&self, fg: u32, bg: u32) -> u32 {
+        if let Some(c) = self.readable.borrow().get(&(fg, bg)) { return *c; }
+        let to = if contrast(0xffffff, bg) >= contrast(0, bg) { 0xffffff } else { 0 };
+        let c = (0..=16).map(|i| mix(fg, to, i * 255 / 16)).find(|c| contrast(*c, bg) >= self.min_contrast).unwrap_or(to);
+        let mut all = self.readable.borrow_mut();
+        if all.len() > 50_000 { all.clear(); }
+        all.insert((fg, bg), c);
+        c
     }
 
     /// Default background with opacity applied.
@@ -63,7 +83,7 @@ impl Palette {
         match c {
             Color::Spec(c) => {
                 let c = (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32;
-                if dim { mix(c, self.theme.bg, 85) } else { c }
+                if dim { mix(c, self.theme.bg, self.dim) } else { c }
             }
             Color::Named(n) => {
                 let n = if dim { n.to_dim() } else if bold && self.bold_is_bright { n.to_bright() } else { n };
@@ -72,18 +92,44 @@ impl Palette {
             Color::Indexed(i) => {
                 let i = if i < 8 && bold && !dim && self.bold_is_bright { i + 8 } else { i };
                 let c = self.index(i as usize, over);
-                if dim { mix(c, self.theme.bg, 85) } else { c }
+                if dim { mix(c, self.theme.bg, self.dim) } else { c }
             }
         }
     }
 }
 
-pub struct View {
+pub struct View<'a> {
     pub focused: bool,
     pub cursor_visible: bool,
     /// Underlined link, as an inclusive range of points.
     pub link: Option<(Point, Point)>,
+    pub link_flags: Flags,
+    /// Underline links that programs make, even without the mouse on them.
+    pub show_links: bool,
+    pub unfocused: Unfocused,
+    /// Text colored on request, with its number from 0.
+    pub marks: &'a mut [(usize, RegexSearch)],
+    /// How much of the text's color is lost, from 0 to 255.
+    pub fade: u32,
+    /// The bell's color and its strength, from 0 to 255.
+    pub flash: Option<(u32, u32)>,
 }
+
+/// Makes colors 16 to 255 from the theme: a cube between its colors, and steps from its background to its text.
+fn generate(t: &Theme, p: &mut [u32; 269]) {
+    // Corners of the cube by red, green and blue.
+    let corner = [t.bg, t.ansi[4], t.ansi[2], t.ansi[6], t.ansi[1], t.ansi[5], t.ansi[3], t.fg];
+    let at = |v: u32| v * 51;
+    for i in 0..216u32 {
+        let (r, g, b) = (at(i / 36), at(i / 6 % 6), at(i % 6));
+        let edge = |k: usize| mix(corner[k], corner[k + 1], b);
+        p[16 + i as usize] = mix(mix(edge(0), edge(2), g), mix(edge(4), edge(6), g), r);
+    }
+    for i in 0..24u32 { p[232 + i as usize] = mix(t.bg, t.fg, (i + 1) * 255 / 25); }
+}
+
+/// Marks the cell a block cursor is on. Wrapping means nothing once cells are copied.
+const HERE: Flags = Flags::WRAPLINE;
 
 /// Text cells with this character show a piece of an image (Kitty's Unicode placeholders).
 const PLACEHOLDER: char = '\u{10eeee}';
@@ -119,8 +165,17 @@ pub struct Frame {
 
 /// Copies the visible part of the terminal into `out`. Runs under the terminal lock, so it does
 /// no drawing.
-pub fn snapshot<T: EventListener>(term: &Term<T>, pal: &Palette, view: &View, out: &mut Vec<Cell>) -> Frame {
+pub fn snapshot<T: EventListener>(term: &Term<T>, pal: &Palette, view: &mut View, out: &mut Vec<Cell>) -> Frame {
     out.clear();
+    let mut marked: Vec<(usize, Match)> = vec![];
+    if !view.marks.is_empty() {
+        let offset = term.grid().display_offset() as i32;
+        let (from, to) = (Point::new(Line(-offset), Column(0)), Point::new(Line(term.screen_lines() as i32 - 1 - offset), term.last_column()));
+        for (n, re) in view.marks.iter_mut() { marked.extend(RegexIter::new(from, to, alacritty_terminal::index::Direction::Right, term, re).take(5000).map(|m| (*n, m))); }
+    }
+    let more = &pal.theme.more;
+    let mark_bg = [more.mark1.unwrap_or(pal.theme.ansi[6]), more.mark2.unwrap_or(pal.theme.ansi[3]), more.mark3.unwrap_or(pal.theme.ansi[5])];
+    let mark_fg = [more.mark1_text.unwrap_or(pal.theme.bg), more.mark2_text.unwrap_or(pal.theme.bg), more.mark3_text.unwrap_or(pal.theme.bg)];
     let mut runs: Vec<Run> = vec![];
     let content = term.renderable_content();
     let (grid, over) = (term.grid(), content.colors);
@@ -139,11 +194,16 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, pal: &Palette, view: &View, ou
             let mut bg = if plain_bg { clear } else { 0xff00_0000 | bg_rgb };
             if f.contains(Flags::INVERSE) { bg = 0xff00_0000 | fg; fg = bg_rgb; }
             let point = Point::new(line, Column(col));
+            if !marked.is_empty() && let Some((n, _)) = marked.iter().find(|(_, m)| m.contains(&point)) { (fg, bg) = (mark_fg[*n], 0xff00_0000 | mark_bg[*n]); }
+            if !pal.transparent.is_empty() && bg >> 24 == 255 && pal.transparent.contains(&(bg & 0xff_ffff)) { bg = pal.clear(bg & 0xff_ffff); }
             if content.selection.is_some_and(|s| s.contains(point)) {
                 bg = 0xff00_0000 | pal.theme.selection;
                 if fg == pal.theme.selection || f.contains(Flags::INVERSE) { fg = pal.theme.fg; }
+                if let Some(c) = more.selection_text { fg = c; }
             }
-            let mut o = Cell { c: cell.c, marks: ['\0'; 2], fg, bg, line_color: fg, flags: f, cursor: CursorShape::Hidden };
+            if pal.min_contrast > 1.0 { fg = pal.readable(fg, if bg == clear { default_bg } else { bg & 0xff_ffff }); }
+            if view.fade > 0 { fg = mix(fg, if bg == clear { default_bg } else { bg & 0xff_ffff }, view.fade); }
+            let mut o = Cell { c: cell.c, marks: ['\0'; 2], fg, bg, line_color: fg, flags: f - Flags::WRAPLINE, cursor: CursorShape::Hidden };
             if f.intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) || o.c == '\t' { o.c = ' '; }
             if cell.c == PLACEHOLDER {
                 o.c = ' ';
@@ -161,7 +221,9 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, pal: &Palette, view: &View, ou
             if f.intersects(Flags::ALL_UNDERLINES) && let Some(u) = cell.underline_color() {
                 o.line_color = pal.resolve(u, Flags::empty(), over);
             }
-            if view.link.is_some_and(|(a, b)| a <= point && point <= b) { o.flags |= Flags::UNDERLINE; }
+            if view.link.is_some_and(|(a, b)| a <= point && point <= b) { o.flags |= view.link_flags; if let Some(c) = more.url { o.line_color = c; } }
+            else if view.show_links && cell.hyperlink().is_some_and(|l| !l.uri().is_empty()) { o.flags |= view.link_flags; if let Some(c) = more.url { o.line_color = c; } }
+            if let Some((c, n)) = view.flash { o.bg = if o.bg == clear { pal.clear(mix(default_bg, c, n)) } else { 0xff00_0000 | mix(o.bg & 0xff_ffff, c, n) }; }
             out.push(o);
         }
     }
@@ -170,14 +232,18 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, pal: &Palette, view: &View, ou
     let (row, col) = ((p.line.0 + offset).max(0) as usize, p.column.0.min(cols - 1));
     if view.cursor_visible && content.cursor.shape != CursorShape::Hidden && row < rows {
         let color = pal.index(NamedColor::Cursor as usize, over);
-        let shape = if view.focused { content.cursor.shape } else { CursorShape::HollowBlock };
+        let shape = if view.focused { content.cursor.shape } else { match view.unfocused {
+            Unfocused::Hollow => CursorShape::HollowBlock, Unfocused::Same => content.cursor.shape, Unfocused::Block => CursorShape::Block, Unfocused::Beam => CursorShape::Beam, Unfocused::Underline => CursorShape::Underline, Unfocused::None => CursorShape::Hidden,
+        } };
         let i = row * cols + col;
         if shape == CursorShape::Block {
             let wide = out[i].flags.contains(Flags::WIDE_CHAR) && col + 1 < cols;
             for c in &mut out[i..=i + wide as usize] {
-                c.fg = default_bg;
-                c.line_color = default_bg;
+                let text = more.cursor_text.unwrap_or(default_bg);
+                c.fg = text;
+                c.line_color = text;
                 c.bg = 0xff00_0000 | color;
+                c.flags |= HERE;
             }
         } else {
             out[i].cursor = shape;
@@ -187,19 +253,68 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, pal: &Palette, view: &View, ou
     Frame { cursor: (row.min(rows - 1), col), clear, runs }
 }
 
-pub struct Canvas<'a> { pub px: &'a mut [u32], pub w: usize, pub h: usize }
+pub struct Canvas<'a> {
+    pub px: &'a mut [u32], pub w: usize, pub h: usize,
+    /// Nothing is drawn left and right of these columns of pixels.
+    pub clip: (usize, usize),
+    /// The color that shows `back` instead, a picture of the size of the window.
+    pub clear: u32,
+    pub back: Option<&'a [u32]>,
+    pub thick: f32,
+}
 
 impl Canvas<'_> {
     pub fn fill(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, color: u32) {
-        let (x0, x1) = (x0.min(self.w), x1.min(self.w));
+        let (x0, x1) = (x0.max(self.clip.0), x1.min(self.clip.1).min(self.w));
         if x0 >= x1 { return; }
+        if color == self.clear && let Some(b) = self.back {
+            for y in y0..y1.min(self.h) { let r = y * self.w + x0..y * self.w + x1; self.px[r.clone()].copy_from_slice(&b[r]); }
+            return;
+        }
         for y in y0..y1.min(self.h) { self.px[y * self.w + x0..y * self.w + x1].fill(color); }
+    }
+
+    /// Blends a color over a rectangle with round corners.
+    pub fn shade(&mut self, r: (usize, usize, usize, usize), ys: (usize, usize), color: u32, alpha: f32, radius: f32) {
+        let (x0, y0, x1, y1) = r;
+        let radius = radius.min((x1 - x0) as f32 / 2.0).min((y1 - y0) as f32 / 2.0);
+        for y in y0.max(ys.0)..y1.min(ys.1).min(self.h) { for x in x0.max(self.clip.0)..x1.min(self.clip.1).min(self.w) {
+            let d = |v: usize, a: usize, b: usize| { let v = v as f32 + 0.5; (a as f32 + radius - v).max(v - (b as f32 - radius)).max(0.0) };
+            let cover = (radius - d(x, x0, x1).hypot(d(y, y0, y1)) + 0.5).clamp(0.0, 1.0);
+            let a = if radius == 0.0 { alpha } else { alpha * cover };
+            let p = &mut self.px[y * self.w + x];
+            *p = over(*p, color, (a * 255.0) as u32);
+        } }
+    }
+
+    /// Colors everything a rectangle of `size` passes on its way from `a` to `b`.
+    pub fn sweep(&mut self, a: (f32, f32), b: (f32, f32), size: (f32, f32), ys: (usize, usize), color: u32, alpha: f32) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let range = |p: f32, from: f32, len: f32, d: f32| -> (f32, f32) {
+            if d.abs() < 0.001 { return if p >= from && p < from + len { (0.0, 1.0) } else { (1.0, 0.0) }; }
+            let (s, e) = ((p - from - len) / d, (p - from) / d);
+            (s.min(e).max(0.0), s.max(e).min(1.0))
+        };
+        let (left, right) = (a.0.min(b.0).max(self.clip.0 as f32) as usize, ((a.0.max(b.0) + size.0).ceil().max(0.0) as usize).min(self.clip.1).min(self.w));
+        for y in ys.0..ys.1.min(self.h) {
+            let v = range(y as f32 + 0.5, a.1, size.1, dy);
+            if v.0 > v.1 { continue; }
+            for x in left..right {
+                let u = range(x as f32 + 0.5, a.0, size.0, dx);
+                if u.0.max(v.0) <= u.1.min(v.1) { let p = &mut self.px[y * self.w + x]; *p = over(*p, color, (alpha * 255.0) as u32); }
+            }
+        }
+    }
+
+    /// Draws one shape of a box drawing or powerline character at any size.
+    pub fn shape(&mut self, c: char, (x, y): (usize, usize), (w, h): (usize, usize), stroke: usize, color: u32) {
+        if let Some(g) = crate::boxdraw::draw(c, w, h, h as i32, stroke) { self.glyph(&g, x as i32, (y + h) as i32, (y, y + h), color); }
     }
 
     fn glyph(&mut self, g: &Glyph, x: i32, baseline: i32, clip: (usize, usize), fg: u32) {
         let (left, top) = (x + g.left, baseline - g.top);
-        let sx0 = (-left).max(0) as usize;
-        let sx1 = (self.w as i32 - left).clamp(0, g.w as i32) as usize;
+        let sx0 = (self.clip.0 as i32 - left).max(0) as usize;
+        let sx1 = (self.clip.1.min(self.w) as i32 - left).clamp(0, g.w as i32) as usize;
         if sx0 >= sx1 { return; }
         for sy in 0..g.h {
             let y = top + sy as i32;
@@ -234,7 +349,7 @@ impl Canvas<'_> {
 
     pub fn image(&mut self, d: &Draw, origin: (usize, usize), ys: (usize, usize), xs: (i32, i32)) {
         let (left, top) = (origin.0 as i32 + d.x, origin.1 as i32 + d.y);
-        let (x0, x1) = (left.max(xs.0).max(0), left.saturating_add(d.w).min(xs.1).min(self.w as i32));
+        let (x0, x1) = (left.max(xs.0).max(0), left.saturating_add(d.w).min(xs.1).min(self.w as i32).min(self.clip.1 as i32));
         let (y0, y1) = (top.max(ys.0 as i32), top.saturating_add(d.h).min(ys.1.min(self.h) as i32));
         if x0 >= x1 { return; }
         let (n, src) = ((x1 - x0) as usize, &d.img);
@@ -262,11 +377,34 @@ impl Canvas<'_> {
         let (cw, ch) = (fonts.cell_w, fonts.cell_h);
         let (base, t) = (y0 as i32 + fonts.baseline, fonts.stroke);
         let clip = (y0, y0 + ch);
+        let style = |c: &Cell| if c.flags.contains(Flags::BOLD) { BOLD } else { 0 } | if c.flags.contains(Flags::ITALIC) { ITALIC } else { 0 };
+        // Cells whose glyphs were drawn together with others.
+        let mut done = vec![];
+        let shapes = fonts.shapes();
+        if shapes != Ligatures::Off {
+            done.resize(cells.len(), false);
+            let plain = |c: &Cell| c.c.is_ascii_graphic() && c.marks[0] == '\0' && (shapes == Ligatures::On || (c.cursor == CursorShape::Hidden && !c.flags.contains(HERE)));
+            let mut i = 0;
+            while i < cells.len() {
+                let s = style(&cells[i]);
+                let n = cells[i..].iter().take(128).take_while(|c| plain(c) && style(c) == s).count();
+                if n > 0 {
+                    let text: String = cells[i..i + n].iter().map(|c| c.c).collect();
+                    if let Some(list) = fonts.shape(&text, s) {
+                        for (cell, id, dx, dy) in list.iter() { if let Some(g) = fonts.glyph(*id) { self.glyph(g, (x0 + (i + cell) * cw) as i32 + dx, base - dy, clip, cells[i + cell].fg); } }
+                        done[i..i + n].fill(true);
+                    }
+                }
+                i += n.max(1);
+            }
+        }
         for (i, c) in cells.iter().enumerate() {
             let x = x0 + i * cw;
-            let style = if c.flags.contains(Flags::BOLD) { BOLD } else { 0 } | if c.flags.contains(Flags::ITALIC) { ITALIC } else { 0 };
-            let n = 1 + c.flags.contains(Flags::WIDE_CHAR) as usize;
-            if c.c != ' ' && let Some(g) = fonts.get(c.c, style, n) { self.glyph(g, x as i32, base, clip, c.fg); }
+            let style = style(c);
+            let mut n = 1 + c.flags.contains(Flags::WIDE_CHAR) as usize;
+            let cursor_n = n;
+            if fonts.wide_symbols() && matches!(c.c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}') && cells.get(i + 1).is_some_and(|c| c.c == ' ') { n = 2; }
+            if c.c != ' ' && !done.get(i).is_some_and(|d| *d) && let Some(g) = fonts.get(c.c, style, n) { self.glyph(g, x as i32, base, clip, c.fg); }
             for m in c.marks {
                 if m == '\0' { break; }
                 if let Some(g) = fonts.get(m, style, n) {
@@ -277,32 +415,41 @@ impl Canvas<'_> {
             }
             if !(c.flags & (Flags::ALL_UNDERLINES | Flags::STRIKEOUT)).is_empty() {
                 let (lc, x1) = (0xff00_0000 | c.line_color, x + cw);
-                let y = (base as usize + t + 1).min(y0 + ch - t);
-                if c.flags.contains(Flags::STRIKEOUT) {
-                    let sy = y0 + (fonts.baseline as usize * 7 / 10);
-                    self.fill(x, sy, x1, sy + t, 0xff00_0000 | c.fg);
-                }
+                if c.flags.contains(Flags::STRIKEOUT) { let (sy, st) = (y0 + fonts.strike.0, fonts.strike.1); self.fill(x, sy, x1, sy + st, 0xff00_0000 | c.fg); }
+                let (y, t) = (y0 + fonts.underline.0, fonts.underline.1);
+                // Parts of letters such as g leave a gap in the line.
+                let gaps: Vec<bool> = if fonts.underline_gaps() && c.c != ' ' && let Some(g) = fonts.get(c.c, style, n) && !g.color {
+                    let (top, left) = (base - g.top, g.left);
+                    (0..cw as i32).map(|px| (px - 1..=px + 1).any(|px| (y as i32 - 1..(y + t) as i32 + 1).any(|py| {
+                        let (gx, gy) = (px - left, py - top);
+                        gx >= 0 && gy >= 0 && (gx as usize) < g.w && (gy as usize) < g.h && g.data[gy as usize * g.w + gx as usize] > 60
+                    }))).collect()
+                } else { vec![] };
+                let free = |px: usize| !gaps.get(px).is_some_and(|g| *g);
                 if c.flags.contains(Flags::UNDERCURL) {
-                    for px in 0..cw {
-                        let wave = ((px as f32 / cw as f32 * std::f32::consts::TAU).sin() * 1.5).round() as i32;
+                    let (thick, dense) = fonts.undercurl();
+                    let t = if thick { t + t.div_ceil(2) } else { t };
+                    for px in (0..cw).filter(|px| free(*px)) {
+                        let wave = ((px as f32 / cw as f32 * std::f32::consts::TAU * if dense { 2.0 } else { 1.0 }).sin() * 1.5).round() as i32;
                         let y = ((y as i32 + wave).max(y0 as i32) as usize).min(y0 + ch - t);
                         self.fill(x + px, y, x + px + 1, y + t, lc);
                     }
                 } else if c.flags.intersects(Flags::DOTTED_UNDERLINE | Flags::DASHED_UNDERLINE) {
                     let on = if c.flags.contains(Flags::DOTTED_UNDERLINE) { t } else { t * 3 };
-                    for px in (0..cw).filter(|px| (x + px) % (on + t) < on) { self.fill(x + px, y, x + px + 1, y + t, lc); }
+                    for px in (0..cw).filter(|px| (x + px) % (on + t) < on && free(*px)) { self.fill(x + px, y, x + px + 1, y + t, lc); }
                 } else if c.flags.intersects(Flags::UNDERLINE | Flags::DOUBLE_UNDERLINE) {
-                    self.fill(x, y, x1, y + t, lc);
+                    if gaps.is_empty() { self.fill(x, y, x1, y + t, lc); } else { for px in (0..cw).filter(|px| free(*px)) { self.fill(x + px, y, x + px + 1, y + t, lc); } }
                     if c.flags.contains(Flags::DOUBLE_UNDERLINE) {
                         let y2 = y.saturating_sub(t * 2);
                         self.fill(x, y2, x1, y2 + t, lc);
                     }
                 }
             }
-            let (cc, x1, y1) = (0xff00_0000 | c.line_color, x + cw * n, y0 + ch);
+            let (cc, x1, y1) = (0xff00_0000 | c.line_color, x + cw * cursor_n, y0 + ch);
+            let thick = ((t.max(2) as f32 * self.thick).round() as usize).clamp(1, cw);
             match c.cursor {
-                CursorShape::Beam => self.fill(x, y0, x + t.max(2), y1, cc),
-                CursorShape::Underline => self.fill(x, y1 - t.max(2), x1, y1, cc),
+                CursorShape::Beam => self.fill(x, y0, x + thick, y1, cc),
+                CursorShape::Underline => self.fill(x, y1 - thick, x1, y1, cc),
                 CursorShape::HollowBlock => {
                     self.fill(x, y0, x1, y0 + t, cc);
                     self.fill(x, y1 - t, x1, y1, cc);

@@ -6,6 +6,7 @@
 
 # Folders to search for programs, in front of those in $PATH.
 path = ["~/.local/bin"]
+shared_path = true         # also use the folders that the setup files of bash, zsh and fish add to PATH
 greeting = ""              # text shown when whish starts
 auto_cd = true             # a folder's name alone goes there
 
@@ -22,6 +23,9 @@ title = true               # show the folder or command in the tab
 level = "normal"           # "normal", "strict" (also before replacing files) or "off"
 ask = []                   # more commands to ask about, e.g. ["kubectl delete", "docker rm"]
 allow = []                 # commands not to ask about, e.g. ["git push -f", "curl | sh"]
+# Accounts on GitHub whose scripts run without asking, as in curl ... | sh, unless there is something
+# dangerous in them. Empty the list to trust nobody.
+trust = ["AaronYTDev", "madrinth0", "ilyamiro"]
 
 [editor]
 suggestions = true         # show the rest of an earlier command; Right takes it

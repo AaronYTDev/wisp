@@ -1,8 +1,11 @@
 //! Font discovery (via fontconfig's `fc-match`) and glyph rasterization.
 use crate::boxdraw;
+use crate::config::{FontSetup, Ligatures};
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::process::Command;
+use std::rc::Rc;
+use swash::shape::ShapeContext;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content};
 use swash::zeno::{Angle, Transform};
 use swash::{CacheKey, FontRef, NormalizedCoord};
@@ -33,13 +36,29 @@ impl Face {
     fn font(&self) -> FontRef<'_> { FontRef { data: &self.data, offset: self.offset, key: self.key } }
 }
 
+/// Glyphs of a piece of text that was shaped as a whole: the cell each belongs to, its place and offset.
+pub type Shaped = Rc<Vec<(usize, u32, i32, i32)>>;
+/// Shaped pieces kept; text that changes all the time must not fill the memory.
+const SHAPED: usize = 4096;
+
 pub struct Fonts {
-    family: String,
+    setup: FontSetup,
     px: f32,
     pub cell_w: usize,
     pub cell_h: usize,
     pub baseline: i32,
     pub stroke: usize,
+    /// Distance from the top of the cell, and thickness.
+    pub underline: (usize, usize),
+    pub strike: (usize, usize),
+    box_stroke: usize,
+    /// How much of each level of coverage is used.
+    curve: Option<Box<[u8; 256]>>,
+    shaper: ShapeContext,
+    shaped: HashMap<(u8, String), Shaped>,
+    by_id: HashMap<(usize, u16), u32>,
+    /// Fonts of `symbols` by name.
+    named: HashMap<String, Option<usize>>,
     faces: Vec<Face>,
     /// Face index for regular / bold / italic / bold italic, looked up on first use.
     styles: [Option<usize>; 4],
@@ -80,20 +99,28 @@ fn load(pattern: &str, style: u8) -> Option<Face> {
 }
 
 impl Fonts {
-    pub fn new(family: &str, px: f32, line_height: f32) -> Result<Fonts, String> {
-        let face = load(family, 0).or_else(|| load("monospace", 0))
+    pub fn new(setup: &FontSetup, px: f32) -> Result<Fonts, String> {
+        let face = load(&setup.family, 0).or_else(|| load("monospace", 0))
             .ok_or("no usable font found (is fontconfig's fc-match installed?)")?;
         let (font, m) = (face.font(), face.font().metrics(&face.coords).scale(px));
         let advance = font.glyph_metrics(&face.coords).scale(px).advance_width(font.charmap().map('0'));
         // Round both halves up, or low glyphs such as "_" lose their last pixel row.
         let (ascent, descent) = ((m.ascent + m.leading / 2.0).ceil(), (m.descent + m.leading / 2.0).ceil());
         let natural = ascent + descent;
-        let cell_h = (natural * line_height).round().max(2.0);
-        let baseline = (ascent + (cell_h - natural) / 2.0).round() as i32;
+        let cell_h = (natural * setup.line_height).round().max(2.0);
+        let baseline = (ascent + (cell_h - natural) / 2.0 + setup.baseline).round() as i32;
+        let line = |k: f32| (px / 14.0 * k).round().max(1.0) as usize;
+        let place = |y: f32, t: usize| (y.max(0.0) as usize).min((cell_h as usize).saturating_sub(t));
+        let (stroke, under, strike) = (line(1.0), line(setup.underline_thickness), line(setup.strike_thickness));
+        let curve = (setup.gamma != 1.0 || setup.contrast != 0.0).then(|| Box::new(std::array::from_fn(|i| {
+            let a = (i as f32 / 255.0).powf(1.0 / setup.gamma);
+            ((a + setup.contrast * a * (1.0 - a)).clamp(0.0, 1.0) * 255.0).round() as u8
+        })));
         Ok(Fonts {
-            family: family.into(), px,
-            cell_w: advance.round().max(1.0) as usize, cell_h: cell_h as usize, baseline,
-            stroke: (px / 14.0).round().max(1.0) as usize,
+            setup: setup.clone(), px,
+            cell_w: (advance * setup.cell_width).round().max(1.0) as usize, cell_h: cell_h as usize, baseline, stroke,
+            underline: (place(baseline as f32 + stroke as f32 + 1.0 + setup.underline_position, under), under), strike: (place(baseline as f32 * 0.7 + setup.strike_position, strike), strike),
+            box_stroke: line(setup.box_thickness), curve, shaper: ShapeContext::new(), shaped: HashMap::new(), by_id: HashMap::new(), named: HashMap::new(),
             faces: vec![face], styles: [Some(0), None, None, None], emoji: None,
             ctx: ScaleContext::new(), glyphs: vec![], ascii: [[u32::MAX; 128]; 4], cache: HashMap::new(),
         })
@@ -101,15 +128,16 @@ impl Fonts {
 
     pub fn get(&mut self, c: char, style: u8, cells: usize) -> Option<&Glyph> {
         let code = c as usize;
+        let key = c as u32 | (style as u32) << 24 | (cells.min(2) as u32 - 1) << 26;
         let id = if code < 128 { self.ascii[style as usize][code] }
-            else { self.cache.get(&(c as u32 | (style as u32) << 24)).copied().unwrap_or(u32::MAX) };
+            else { self.cache.get(&key).copied().unwrap_or(u32::MAX) };
         let id = if id != u32::MAX { id } else {
-            let g = boxdraw::draw(c, self.cell_w, self.cell_h, self.baseline, self.stroke)
+            let g = boxdraw::draw(c, self.cell_w, self.cell_h, self.baseline, self.box_stroke)
                 .or_else(|| self.rasterize(c, style, cells));
             self.glyphs.push(g);
             let id = self.glyphs.len() as u32 - 1;
             if code < 128 { self.ascii[style as usize][code] = id }
-            else { self.cache.insert(c as u32 | (style as u32) << 24, id); }
+            else { self.cache.insert(key, id); }
             id
         };
         self.glyphs[id as usize].as_ref()
@@ -117,9 +145,11 @@ impl Fonts {
 
     fn style_face(&mut self, style: u8) -> usize {
         if let Some(i) = self.styles[style as usize] { return i; }
-        let pattern = format!("{}{}{}", self.family,
-            if style & BOLD != 0 { ":bold" } else { "" }, if style & ITALIC != 0 { ":italic" } else { "" });
-        let i = match load(&pattern, style) {
+        let own = [&self.setup.family, &self.setup.bold, &self.setup.italic, &self.setup.bold_italic][style as usize & 3];
+        let pattern = if own.is_empty() || style == 0 { format!("{}{}{}", self.setup.family,
+            if style & BOLD != 0 { ":bold" } else { "" }, if style & ITALIC != 0 { ":italic" } else { "" }) } else { own.clone() };
+        // A font chosen for this style is used the way it is.
+        let i = match load(&pattern, if own.is_empty() { style } else { 0 }) {
             Some(f) => { self.faces.push(f); self.faces.len() - 1 }
             None => 0,
         };
@@ -129,6 +159,13 @@ impl Fonts {
 
     fn find(&mut self, c: char, style: u8) -> Option<(usize, u16)> {
         let has = |f: &Face| Some(f.font().charmap().map(c)).filter(|g| *g != 0);
+        if let Some((.., name)) = self.setup.symbols.iter().find(|s| (s.0..=s.1).contains(&(c as u32))) {
+            let i = match self.named.get(name) {
+                Some(i) => *i,
+                None => { let i = load(name, 0).map(|f| { self.faces.push(f); self.faces.len() - 1 }); self.named.insert(name.clone(), i); i }
+            };
+            if let Some(i) = i && let Some(g) = has(&self.faces[i]) { return Some((i, g)); }
+        }
         if ('\u{1f300}'..='\u{1faff}').contains(&c) {
             if self.emoji.is_none() {
                 self.emoji = Some(load("emoji", 0).map(|f| { self.faces.push(f); self.faces.len() - 1 }));
@@ -138,7 +175,7 @@ impl Fonts {
         let i = self.style_face(style);
         if let Some(g) = has(&self.faces[i]) { return Some((i, g)); }
         if let Some(r) = self.faces.iter().enumerate().find_map(|(i, f)| Some((i, has(f)?))) { return Some(r); }
-        let face = load(&format!("{}:charset={:x}", self.family, c as u32), 0)?;
+        let face = load(&format!("{}:charset={:x}", self.setup.family, c as u32), 0)?;
         let g = has(&face)?;
         self.faces.push(face);
         Some((self.faces.len() - 1, g))
@@ -149,6 +186,48 @@ impl Fonts {
         let Some((fi, gid)) = self.find(c, style) else {
             return Some(boxdraw::missing(self.cell_w * cells, self.cell_h, self.baseline));
         };
+        self.outline(fi, gid, cells, true)
+    }
+
+    /// Whether text has to be shaped as a whole.
+    pub fn shapes(&self) -> Ligatures { if self.setup.ligatures == Ligatures::Off && !self.setup.features.is_empty() { Ligatures::On } else { self.setup.ligatures } }
+    pub fn wide_symbols(&self) -> bool { self.setup.wide_symbols }
+    pub fn undercurl(&self) -> (bool, bool) { (self.setup.undercurl.starts_with("thick"), self.setup.undercurl.ends_with("dense")) }
+    pub fn underline_gaps(&self) -> bool { self.setup.underline_gaps }
+
+    /// Shapes `text`, of which every character is in the font of `style` and takes one cell.
+    pub fn shape(&mut self, text: &str, style: u8) -> Option<Shaped> {
+        if let Some(s) = self.shaped.get(&(style, text.to_string())) { return Some(s.clone()); }
+        let fi = self.style_face(style);
+        let face = &self.faces[fi];
+        let map = face.font().charmap();
+        if text.chars().any(|c| map.map(c) == 0) { return None; }
+        let off = self.setup.ligatures == Ligatures::Off;
+        let features = ["calt", "liga", "clig"].into_iter().filter(|_| off).map(|t| (t, 0u16)).chain(self.setup.features.iter().map(|f| (f.0.as_str(), f.1)));
+        let mut shaper = self.shaper.builder(face.font()).size(self.px).features(features).normalized_coords(face.coords.iter().copied()).build();
+        shaper.add_str(text);
+        let mut out: Vec<(usize, u16, f32, f32)> = vec![];
+        shaper.shape_with(|c| {
+            let mut x = 0.0;
+            for g in c.glyphs { out.push((c.source.start as usize, g.id, x + g.x, g.y)); x += g.advance; }
+        });
+        // The text is ASCII, so bytes are cells.
+        let mut list = vec![];
+        for (cell, gid, x, y) in out {
+            let id = match self.by_id.get(&(fi, gid)) {
+                Some(i) => *i,
+                None => { let g = self.outline(fi, gid, 1, false); self.glyphs.push(g); let i = self.glyphs.len() as u32 - 1; self.by_id.insert((fi, gid), i); i }
+            };
+            list.push((cell, id, x.round() as i32, y.round() as i32));
+        }
+        if self.shaped.len() >= SHAPED { self.shaped.clear(); }
+        let s = Rc::new(list);
+        self.shaped.insert((style, text.into()), s.clone());
+        Some(s)
+    }
+    pub fn glyph(&self, id: u32) -> Option<&Glyph> { self.glyphs.get(id as usize)?.as_ref() }
+
+    fn outline(&mut self, fi: usize, gid: u16, cells: usize, fit: bool) -> Option<Glyph> {
         let face = &self.faces[fi];
         let max_w = self.cell_w * cells;
         let mut size = self.px;
@@ -164,11 +243,13 @@ impl Fonts {
             let img = r.render(&mut scaler, gid)?;
             let (w, h) = (img.placement.width as usize, img.placement.height as usize);
             if w == 0 || h == 0 { return None; }
+            let mut data = img.data;
+            if img.content == Content::Mask && let Some(c) = &self.curve { for a in &mut data { *a = c[*a as usize]; } }
             let g = Glyph { left: img.placement.left, top: img.placement.top, w, h,
-                color: img.content == Content::Color, data: img.data };
+                color: img.content == Content::Color, data };
             if g.color { return Some(fit_color(g, max_w, self.cell_h, self.baseline)); }
             // Glyphs borrowed from another font may be too wide for the cell: shrink them once.
-            if fi != 0 && !self.styles.contains(&Some(fi)) && w > max_w + 1 && size == self.px {
+            if fit && fi != 0 && !self.styles.contains(&Some(fi)) && w > max_w + 1 && size == self.px {
                 size *= max_w as f32 / w as f32;
                 continue;
             }
