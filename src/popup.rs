@@ -19,7 +19,7 @@ pub enum Popup {
     /// Runs something once it is answered with yes.
     Ask { text: String, then: Then },
 }
-pub enum Then { Paste(String), Reply(u64, String) }
+pub enum Then { Paste(String), Reply(u64, String), /** Sends keys that were held back to their panes. */ Type(Vec<(u64, Vec<u8>)>), Save(std::path::PathBuf, String) }
 
 /// Short keys for `n` things, all of the same length.
 pub fn letters(n: usize, from: &str) -> Vec<String> {

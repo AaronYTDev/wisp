@@ -100,7 +100,7 @@ pub struct FontSetup {
 pub struct Scrollbar { pub show: When, pub click: bool, pub width: usize, pub hover_width: usize, pub gap: usize, pub radius: usize, pub min_length: usize, pub opacity: f32, pub track_opacity: f32 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Background { pub image: String, pub fit: Fit, pub tint: f32, pub logo: String, pub logo_position: String, pub logo_opacity: f32, pub logo_size: f32 }
+pub struct Background { /** Colors from one side to the other. */ pub gradient: Vec<u32>, pub gradient_angle: usize, pub image: String, pub fit: Fit, pub tint: f32, pub logo: String, pub logo_position: String, pub logo_opacity: f32, pub logo_size: f32 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tabs {
@@ -134,7 +134,7 @@ pub enum Action {
     // Panes
     Split(Option<Dir>, String), ClosePane, NextPane, PrevPane, LastPane, Focus(Dir), MovePane(Dir), PaneForward, PaneBackward, Resize(Dir), EqualPanes, ZoomPane, NextLayout, SetLayout(Layout), RotateSplit, PaneToTab, SelectPane, Broadcast,
     // Tabs and windows
-    NewTabWith(String), ReopenTab, LastTab, SelectTab, RenameTab, CloseOtherTabs, CloseOtherPanes, CloseWindow, Maximize, ToggleTitleBar, ToggleTabBar, Session(String),
+    NewTabWith(String), ReopenTab, CopyMode, SaveSession(String), LastTab, SelectTab, RenameTab, CloseOtherTabs, CloseOtherPanes, CloseWindow, Maximize, ToggleTitleBar, ToggleTabBar, Session(String),
     // History and the clipboard
     HalfUp, HalfDown, PromptUp, PromptDown, ShowHistory, ShowOutput, CopyOutput, SelectAll, CopyOrInterrupt, CopyColors, ClearHistory, ClearScreen, Reset, CopyTo(String), PasteFrom(String),
     // Mouse
@@ -229,6 +229,8 @@ pub struct Config {
     pub copy_on_select: bool,
     pub confirm_close: bool,
     pub confirm_paste: bool,
+    pub confirm_danger: bool,
+    pub confirm_words: Vec<String>,
     pub paste_trim: bool,
     pub clipboard_read: Access,
     pub clipboard_write: bool,
@@ -458,7 +460,7 @@ pub fn load_theme(name: &str, config: &Path, warn: &mut Vec<String>) -> Theme {
 
 /// Every action without an argument, for menus.
 pub const ACTIONS: &[&str] = &[
-    "none", "copy", "paste", "paste_selection", "new_tab", "close_tab", "reopen_tab", "next_tab", "prev_tab", "move_tab_left", "move_tab_right",
+    "none", "copy", "paste", "paste_selection", "new_tab", "close_tab", "reopen_tab", "copy_mode", "save_session", "next_tab", "prev_tab", "move_tab_left", "move_tab_right",
     "new_window", "zoom_in", "zoom_out", "zoom_reset", "scroll_up", "scroll_down", "page_up", "page_down", "scroll_top",
     "scroll_bottom", "clear", "search", "fullscreen", "next_theme", "edit_config", "reload_config",
     "split", "split_left", "split_right", "split_up", "split_down", "close_pane", "next_pane", "prev_pane", "last_pane", "focus_left", "focus_right", "focus_up", "focus_down",
@@ -485,7 +487,7 @@ pub fn parse_action(s: &str) -> Option<Action> {
         let text = t.to_string();
         return Some(match name {
             "split" => Split(Option::None, text), "split_left" => Split(Some(Dir::Left), text), "split_right" => Split(Some(Dir::Right), text), "split_up" => Split(Some(Dir::Up), text), "split_down" => Split(Some(Dir::Down), text),
-            "new_tab" => NewTabWith(text), "session" => Session(text), "copy_to" => CopyTo(text), "paste_from" => PasteFrom(text), "theme" => Theme(text), "mode" => Mode(text),
+            "new_tab" => NewTabWith(text), "session" => Session(text), "save_session" => SaveSession(text), "copy_to" => CopyTo(text), "paste_from" => PasteFrom(text), "theme" => Theme(text), "mode" => Mode(text),
             "layout" => SetLayout(LAYOUTS.iter().find(|l| l.0 == t)?.1), "opacity" => Opacity(t.parse().ok().filter(|o| (0.0..=1.0).contains(o))?),
             "hint_open" => Hints(Hint::Open, text), "hint_copy" => Hints(Hint::Copy, text), "hint_insert" => Hints(Hint::Insert, text),
             "signal" => Signal(signal(t)?), "set" if t.contains('=') => Set(text),
@@ -495,7 +497,7 @@ pub fn parse_action(s: &str) -> Option<Action> {
     }
     Some(match s {
         "none" => None, "copy" => Copy, "paste" => Paste, "paste_selection" => PasteSelection,
-        "new_tab" => NewTab, "close_tab" => CloseTab, "reopen_tab" => ReopenTab, "next_tab" => NextTab, "prev_tab" => PrevTab,
+        "new_tab" => NewTab, "close_tab" => CloseTab, "reopen_tab" => ReopenTab, "copy_mode" => CopyMode, "save_session" => SaveSession(String::new()), "next_tab" => NextTab, "prev_tab" => PrevTab,
         "move_tab_left" => MoveTabLeft, "move_tab_right" => MoveTabRight, "new_window" => NewWindow,
         "zoom_in" => ZoomIn, "zoom_out" => ZoomOut, "zoom_reset" => ZoomReset,
         "scroll_up" => ScrollUp, "scroll_down" => ScrollDown, "page_up" => PageUp, "page_down" => PageDown,
@@ -608,7 +610,7 @@ pub fn parse_key(s: &str) -> Option<(ModifiersState, BindKey)> {
 
 pub const DEFAULT_KEYS: &[(&str, &str)] = &[
     ("ctrl+shift+c", "copy"), ("ctrl+shift+v", "paste"), ("shift+insert", "paste_selection"),
-    ("ctrl+shift+t", "new_tab"), ("ctrl+shift+w", "close_tab"), ("ctrl+shift+o", "reopen_tab"), ("ctrl+shift+n", "new_window"),
+    ("ctrl+shift+t", "new_tab"), ("ctrl+shift+w", "close_tab"), ("ctrl+shift+o", "reopen_tab"), ("ctrl+shift+space", "copy_mode"), ("ctrl+shift+n", "new_window"),
     ("ctrl+tab", "next_tab"), ("ctrl+shift+tab", "prev_tab"),
     ("ctrl+pagedown", "next_tab"), ("ctrl+pageup", "prev_tab"),
     ("ctrl+shift+pageup", "move_tab_left"), ("ctrl+shift+pagedown", "move_tab_right"),
@@ -727,7 +729,7 @@ impl Config {
                 box_thickness: 1.0, undercurl: "thin".into(), underline_gaps: false, gamma: 1.0, contrast: 0.0, draw_boxes: true, fake_styles: true },
             font_size: 11.0, min_contrast: 1.0, dim: 0.33, bold_is_bright: false,
             blur: false, start: Start::Normal, position: None, resize_in_steps: false, title: "{title}".into(), class: "wisp".into(), transparent: vec![],
-            back: Background { image: String::new(), fit: Fit::Cover, tint: 0.0, logo: String::new(), logo_position: "bottom-right".into(), logo_opacity: 0.5, logo_size: 0.0 },
+            back: Background { gradient: vec![], gradient_angle: 90, image: String::new(), fit: Fit::Cover, tint: 0.0, logo: String::new(), logo_position: "bottom-right".into(), logo_opacity: 0.5, logo_size: 0.0 },
             tabs: Tabs { edge: Edge::Top, style: TabStyle::Flat, align: Align::Left, after_close: AfterClose::Near, title: "{bell}{activity}{progress}{status}{index} {title}".into(), active_title: String::new(), separator: "│".into(),
                 max_width: 28, min_tabs: 2, side_width: 20, active_bold: false, active_italic: false, bold: false, italic: false, bell: "!".into(), activity: String::new(), new_at_end: false, margin: 0, padding: 4 },
             panes: Panes { layouts: LAYOUTS.iter().map(|l| l.1).collect(), borders: Borders::Between, border_width: 1, gap: 0, dim: 0.0, place: NewPlace::After, main_size: 0.5, main_count: 1,
@@ -738,7 +740,7 @@ impl Config {
             ring: Bell { urgent: true, sound: String::new(), flash: 0.0, command: String::new() },
             blink_interval: 530, blink_stop: 0.0, unfocused: Unfocused::Hollow, cursor_thickness: 1.0, cursor_opacity: 1.0, cursor_invert: false, trail: 0, trail_from: 2, touch_speed: 1.0,
             pager: ["less", "-R", "+G"].map(String::from).to_vec(), scroll_on_output: false, scroll_on_key: true, wheel_in_programs: true, copy_clears: false, typing_clears: true, option_as_alt: "none".into(),
-            confirm_paste: false, paste_trim: false, clipboard_read: Access::Deny, clipboard_write: true, notifications: true, notify_after: 0, hold: false, term: "xterm-256color".into(), editor: String::new(),
+            confirm_paste: false, confirm_danger: true, confirm_words: vec![], paste_trim: false, clipboard_read: Access::Deny, clipboard_write: true, notifications: true, notify_after: 0, hold: false, term: "xterm-256color".into(), editor: String::new(),
             session: String::new(), remote: false, hooks: HashMap::new(),
             actions: HashMap::new(), sequences: vec![], sequence_timeout: 0.0, modes: HashMap::new(), remap: vec![], mouse_keys: HashMap::new(),
             columns: 100, rows: 30, padding: [8; 4], opacity: 1.0, unfocused_opacity: 1.0, opacity_everywhere: false, balance_padding: false, show_size: false, directory: "current".into(), decorations: true, tab_bar: TabBar::Auto, max_fps: 120,
@@ -826,6 +828,11 @@ s.get("undercurl", "\"thin\", \"thick\", \"thin-dense\" or \"thick-dense\"", &mu
 
         let b = &mut c.back;
         let mut s = section(&mut root, "background", warn);
+        s.get("gradient", "two or more colors like \"#1a1b26 #3b2a55\"", &mut b.gradient, |v| {
+            let all = v.as_str()?.split_whitespace().map(parse_color).collect::<Option<Vec<u32>>>()?;
+            (all.len() != 1).then_some(all)
+        });
+        s.int("gradient_angle", 0, 360, &mut b.gradient_angle);
         s.text("image", &mut b.image);
         s.choice("fit", &[("cover", Fit::Cover), ("contain", Fit::Contain), ("stretch", Fit::Stretch), ("tile", Fit::Tile), ("mirror", Fit::Mirror), ("center", Fit::Center)], &mut b.fit);
         s.num("tint", 0.0, 1.0, &mut b.tint);
@@ -934,6 +941,8 @@ s.get("undercurl", "\"thin\", \"thick\", \"thin-dense\" or \"thick-dense\"", &mu
         s.choice("bell", &[("urgent", true), ("none", false)], &mut c.ring.urgent);
         s.bool("confirm_close", &mut c.confirm_close);
         s.bool("confirm_paste", &mut c.confirm_paste);
+        s.bool("confirm_danger", &mut c.confirm_danger);
+        s.get("confirm_words", "a list like [\"push --force\"]", &mut c.confirm_words, strings);
         s.bool("paste_trim", &mut c.paste_trim);
         s.choice("clipboard_read", &[("ask", Access::Ask), ("allow", Access::Allow), ("deny", Access::Deny)], &mut c.clipboard_read);
         s.bool("clipboard_write", &mut c.clipboard_write);

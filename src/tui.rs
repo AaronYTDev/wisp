@@ -49,6 +49,8 @@ const APPEARANCE: &[Setting] = &[
     set("window", "blur", "Blur", Kind::Bool, "Blurs what is behind a see-through window, where the desktop can do that."),
     set("window", "padding", "Padding", int(0, 200, 1), "Pixels around the text. The config file also takes [top, right, bottom, left]."),
     set("window", "balance_padding", "Balance padding", Kind::Bool, "Shares the room left over between all sides of the text."),
+    set("background", "gradient", "Gradient", Kind::Text, "Two or more colors behind the text, such as #1a1b26 #3b2a55"),
+    set("background", "gradient_angle", "Gradient angle", Kind::Int { lo: 0, hi: 360, step: 15 }, "0 goes to the right, 90 down."),
     set("background", "image", "Picture", Kind::Text, "A PNG, JPEG, GIF or WebP file behind the text, such as ~/Pictures/hills.jpg"),
     set("background", "fit", "Picture size", Kind::Choice(&["cover", "contain", "stretch", "tile", "mirror", "center"]), "How the picture fills the window."),
     set("background", "tint", "Picture tint", float(0.0, 1.0, 0.05), "How much of the background color covers the picture, so that text stays readable."),
@@ -162,6 +164,7 @@ const BEHAVIOR: &[Setting] = &[
     set("behavior", "typing_clears", "Typing deselects", Kind::Bool, "Typing ends the selection."),
     set("behavior", "confirm_close", "Confirm closing", Kind::Bool, "Ask before closing a tab where a program is running."),
     set("behavior", "confirm_paste", "Confirm pasting", Kind::Bool, "Ask before pasting several lines or control characters."),
+    set("behavior", "confirm_danger", "Stop disasters", Kind::Bool, "Ask before a typed command that would ruin the system, such as rm -rf /"),
     set("behavior", "paste_trim", "Trim pastes", Kind::Bool, "Leaves out spaces and line breaks at the end."),
     set("behavior", "clipboard_read", "Programs read clipboard", Kind::Choice(&["deny", "ask", "allow"]), "Anything in the terminal can ask, also over ssh. \"allow\" gives it all you copied."),
     set("behavior", "clipboard_write", "Programs copy", Kind::Bool, "Programs may put text on the clipboard."),
@@ -1228,7 +1231,7 @@ mod tests {
         for (name, item) in d.iter() {
             let keys: Vec<(&str, &str)> = match item.as_table() { Some(t) => t.iter().map(|(k, _)| (name, k)).collect(), None => vec![("", name)] };
             // These hold lists or tables, which are easier to write in the file.
-            let by_hand = [("font", "symbols"), ("window", "transparent"), ("window", "position"), ("keyboard", "remap")];
+            let by_hand = [("font", "symbols"), ("window", "transparent"), ("window", "position"), ("keyboard", "remap"), ("behavior", "confirm_words")];
             for (s, k) in keys.into_iter().filter(|k| !by_hand.contains(k)) { assert!(all().any(|x| (x.section, x.key) == (s, k)), "{s}.{k} is missing from the menu"); }
         }
         let e = editor("agree", "");

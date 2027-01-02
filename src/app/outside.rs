@@ -163,6 +163,31 @@ impl App {
         self.new_tab(Some(run), None)
     }
 
+    /// Writes the open tabs and panes down as a session file. Programs started by hand are left out.
+    pub(super) fn save_session(&mut self, file: &str) {
+        let file = [file, &self.cfg.session, "session.toml"].into_iter().find(|f| !f.is_empty()).unwrap_or_default();
+        let path = config::beside(file, &self.args.config);
+        let mut out = String::from("# Tabs and panes saved by wisp. To open them at the start, set `session` under [window] to this file.\n");
+        let text = |s: &str| toml::Value::String(s.into()).to_string();
+        for t in &self.tabs {
+            if t.pane().settings { continue; }
+            out += "\n[[tab]]\n";
+            if let Some(n) = &t.name { out += &format!("title = {}\n", text(n)); }
+            if let Some(l) = config::LAYOUTS.iter().find(|l| l.1 == t.plan.layout) { out += &format!("layout = \"{}\"\n", l.0); }
+            for (i, p) in t.panes.iter().enumerate() {
+                out += "[[tab.pane]]\n";
+                if let Some(d) = p.cwd().as_deref().and_then(|d| d.to_str()) { out += &format!("dir = {}\n", text(d)); }
+                if let Some(r) = &p.run { out += &format!("run = [{}]\n", r.iter().map(|w| text(w)).collect::<Vec<_>>().join(", ")); }
+                if i > 0 { out += if t.plan.tree.as_ref().is_some_and(|n| n.is_beside(p.id)) { "split = \"right\"\n" } else { "split = \"down\"\n" }; }
+            }
+        }
+        if path.exists() { self.popup = Some(Popup::Ask { text: format!("Replace {}?", path.display()), then: crate::popup::Then::Save(path, out) }); self.dirty = true; }
+        else { self.write_session(&path, &out); }
+    }
+    pub(super) fn write_session(&mut self, path: &std::path::Path, text: &str) {
+        self.say(match std::fs::write(path, text) { Ok(()) => format!("saved to {}", path.display()), Err(e) => format!("{}: {e}", path.display()) });
+    }
+
     pub(super) fn open_session(&mut self, file: &str) -> Result<(), String> {
         let text = std::fs::read_to_string(config::beside(file, &self.args.config)).map_err(|e| format!("{file}: {e}"))?;
         for tab in read_session(&text).map_err(|e| format!("{file}: {e}"))? {
@@ -274,6 +299,11 @@ mod tests {
         let mut c = osascript("return (item 1 of argv) & (item 2 of argv)", texts.clone());
         assert_eq!(c.get_args().nth(6), Some("--".as_ref()));
         if cfg!(target_os = "macos") { assert_eq!(String::from_utf8(c.output().unwrap().stdout).unwrap().trim_end(), texts.concat()); }
+    }
+    #[test]
+    fn saved_sessions_can_be_read() {
+        let t = read_session("[[tab]]\ntitle = \"a\"\nlayout = \"tall\"\n[[tab.pane]]\ndir = \"/x\"\n[[tab.pane]]\nrun = [\"a b\", \"c\"]\nsplit = \"right\"\n").unwrap();
+        assert_eq!((t[0].parts.len(), t[0].parts[1].run.as_ref().unwrap().len()), (2, 2));
     }
     #[test]
     fn color_schemes_are_read() {

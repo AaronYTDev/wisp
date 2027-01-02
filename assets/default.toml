@@ -76,6 +76,8 @@ max_fps = 120
 
 # A picture behind the text, and a small one in a corner.
 [background]
+gradient = ""              # two or more colors, e.g. "#1a1b26 #3b2a55"
+gradient_angle = 90        # 0 goes to the right, 90 down
 image = ""                 # PNG, JPEG, GIF or WebP, e.g. "~/Pictures/hills.jpg"
 fit = "cover"              # "cover", "contain", "stretch", "tile", "mirror" or "center"
 tint = 0.0                 # how much of the background color covers it, up to 1.0
@@ -184,6 +186,8 @@ copy_clears = false        # copying ends the selection
 typing_clears = true       # so does typing
 confirm_close = true       # ask before closing a tab where a program is running
 confirm_paste = false      # ask before pasting several lines or control characters
+confirm_danger = true      # ask before a typed command that would ruin the system, such as rm -rf /
+confirm_words = []         # ask before commands with these in them too, e.g. ["push --force", "DROP TABLE"]
 paste_trim = false         # leave out spaces and line breaks at the end
 clipboard_read = "deny"    # may programs read the clipboard, also over ssh? "ask" or "allow"
 clipboard_write = true

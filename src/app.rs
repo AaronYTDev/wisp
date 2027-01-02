@@ -100,6 +100,8 @@ struct Pane {
     /// When the running command was started.
     started: Option<Instant>,
     progress: Option<u8>,
+    /// The command it was started with, if that is not the shell.
+    run: Option<Vec<String>>,
     /// How the last command ended, if that was while the tab was not open.
     ended: Option<u8>,
     marks: Vec<(usize, RegexSearch)>,
@@ -429,6 +431,7 @@ impl App {
 
     /// Starts a program in a terminal of its own.
     fn start(&mut self, id: u64, run: Option<Vec<String>>, dir: Option<PathBuf>, geo: Geo) -> Result<Pane, String> {
+        let own = run.clone();
         let command = run.or_else(|| self.cfg.shell_command());
         let mut env = self.cfg.env.clone();
         // Apps of a Mac start in / and without a language. Its usual way to start a shell hides the shell behind `login`.
@@ -463,7 +466,7 @@ impl App {
             self.cfg.image_memory << 20, self.cfg.images, Arc::new(move || wake.send_event(Event::Wakeup)))));
         let sender = pty::spawn(pty, term.clone(), gfx.clone(), listener.clone()).map_err(|e| e.to_string())?;
         let told = (ws.num_lines, ws.num_cols, ws.cell_width, ws.cell_height);
-        Ok(Pane { id, term, gfx, listener, pty: sender, pending, pid, tty, title: String::new(), settings: false, told, area: None, geo, bell: false, flash: None, started: None, progress: None, ended: None,
+        Ok(Pane { id, term, gfx, listener, pty: sender, pending, pid, tty, title: String::new(), settings: false, told, area: None, geo, bell: false, flash: None, started: None, progress: None, ended: None, run: own,
             marks: vec![], dead: false, cells: vec![], old_cells: vec![], signs: vec![], old_signs: vec![], old_title: vec![], old_clear: 0 })
     }
 
@@ -706,6 +709,8 @@ impl App {
                 match w.first() {
                     Some(m) => self.say(m.clone()),
                     None if announce => self.say("config reloaded"),
+                    // A session is saved beside the config, which leads here too.
+                    None if self.message.as_ref().is_some_and(|m| m.0.starts_with("saved to ")) => {}
                     None => self.message = None,
                 }
                 c

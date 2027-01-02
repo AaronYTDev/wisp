@@ -158,6 +158,20 @@ split = "right"
 run = "htop"
 ```
 
+The action `save_session` writes the open tabs, panes and folders to such a file. Put it on a key or choose it
+with Ctrl+Shift+P.
+
+## Disasters
+
+Press Enter on `sudo rm -rf /*` and wisp asks before the shell gets it. The same goes for overwriting or formatting
+disks, fork bombs, crashing the kernel, and a few more, in any shell and over ssh. Add your own under `[behavior]`:
+
+```toml
+confirm_words = ["push --force", "DROP TABLE"]
+```
+
+It reads the line on the screen, so it can't see what scripts and aliases do. `confirm_danger = false` turns it off.
+
 ## Shell marks and remote control
 
 whish tells wisp where prompts and output are. So you can jump between prompts, open or copy the output
@@ -185,6 +199,7 @@ It is off by default because actions can type commands, so anything running in w
 | Ctrl+Shift+Enter / X | new pane / close pane |
 | Alt+Shift+arrows, Ctrl+Shift+] / [ | switch panes |
 | Ctrl+Shift+O | open the last closed tab again, in its folder |
+| Ctrl+Shift+Space | copy mode: move, select and copy with the keys of vi |
 | Ctrl+Shift+L / Z | next layout / show only this pane |
 | Ctrl+Shift+P | all actions |
 | Ctrl+Shift+E | open a link by typing its letters |
@@ -214,6 +229,7 @@ where it goes, the bottom line shows it. Hold Shift to select inside programs th
 | `src/gfx.rs`, `src/decode.rs` | the graphics protocol; decoding and scaling on other threads |
 | `src/render.rs` | draws only the rows that changed, on the CPU |
 | `src/font.rs`, `src/boxdraw.rs` | glyphs, font fallback, emoji, gapless borders |
+| `src/guard.rs` | notices commands that would ruin the system |
 | `src/fontscan.rs` | finds fonts where fontconfig is missing, as on macOS |
 | `src/input.rs` | keys, mouse, paste, link detection |
 | `src/config.rs` | settings, themes, key bindings |

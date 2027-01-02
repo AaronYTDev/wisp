@@ -22,6 +22,14 @@ impl Area {
 pub enum Node { Leaf(u64), Split { side: bool, ratio: f32, a: Box<Node>, b: Box<Node> } }
 
 impl Node {
+    /// Whether the closest split around a pane puts it beside its neighbor, and not below.
+    pub fn is_beside(&self, id: u64) -> bool {
+        match self {
+            Node::Leaf(_) => false,
+            Node::Split { side, a, b, .. } => match [a, b].into_iter().find(|n| n.has(id)).map(|n| &**n) { Some(n @ Node::Split { .. }) => n.is_beside(id), _ => *side },
+        }
+    }
+
     fn place(&self, r: Area, gap: usize, out: &mut Vec<(u64, Area)>) {
         match self {
             Node::Leaf(id) => out.push((*id, r)),
